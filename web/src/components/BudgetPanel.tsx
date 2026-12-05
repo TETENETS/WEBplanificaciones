@@ -38,7 +38,7 @@ export default function BudgetPanel() {
       <label>Margen (dB){num('marginDb')}</label>
       <label>Clase PON
         <select value={f.ponClass} onChange={e => setF({ ...f, ponClass: e.target.value })}>
-          <option>GPON B+</option><option>GPON C+</option><option>XGS-PON N1</option>
+          <option>GPON B+</option><option>GPON C+</option><option>XGS-PON</option><option>EPON</option>
         </select>
       </label>
       <button className="primary" onClick={calc}>Calcular</button>

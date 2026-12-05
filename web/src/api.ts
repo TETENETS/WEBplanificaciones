@@ -159,6 +159,9 @@ export const api = {
   createCable: (c: { name: string; fiber_count: number; from_element_id: number; to_element_id: number; coordinates: [number, number][]; properties?: Record<string, unknown> }) =>
     req<Cable>('POST', '/cables', c),
   deleteCable: (id: number) => req<void>('DELETE', `/cables/${id}`),
+  updateCable: (id: number, p: Partial<{ name: string; attenuation_db_km: number; from_element_id: number; to_element_id: number; properties: Record<string, unknown>; coordinates: [number, number][] }>) =>
+    req<Cable>('PATCH', `/cables/${id}`, p),
+  pointsToPoles: (id: number) => req<{ created: number }>('POST', `/cables/${id}/points-to-poles`),
   autoRoute: (from_element_id: number, to_element_id: number, max_span_m: number) =>
     req<AutoRoute>('POST', '/routes/auto', { from_element_id, to_element_id, max_span_m }),
   importElements: (csv: string, type: 'POSTE' | 'CLIENTE' | 'CTO') =>
@@ -176,6 +179,9 @@ export const api = {
   connect: (elementId: number, c: Omit<Connection, 'id' | 'kind'> & { kind?: string }) =>
     req<Connection>('POST', `/elements/${elementId}/connections`, c),
   disconnect: (id: number) => req<void>('DELETE', `/connections/${id}`),
+  connectBatch: (elementId: number, pairs: { a_kind: EndKind; a_id: number; a_port: number; b_kind: EndKind; b_id: number; b_port: number }[], kind?: 'fusion' | 'conector') =>
+    req<Connection[]>('POST', `/elements/${elementId}/connections/batch`, { pairs, kind }),
+  disconnectBatch: (ids: number[]) => req<void>('POST', '/connections/disconnect-batch', { ids }),
 
   flashlight: (kind: EndKind, id: number, port: number, direction: 'down' | 'up') =>
     req<FlashlightResult>('GET', `/flashlight?kind=${kind}&id=${id}&port=${port}&direction=${direction}`),

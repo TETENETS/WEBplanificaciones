@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { MapContainer, CircleMarker, Polyline, Circle, Popup, Tooltip, useMap, useMapEvents } from 'react-leaflet';
+import { MapContainer, CircleMarker, Polyline, Circle, Popup, Tooltip, useMap, useMapEvents, Marker } from 'react-leaflet';
 import type { LatLngBoundsExpression } from 'leaflet';
+import L from 'leaflet';
 import { api, AppConfig, AutoRoute, Cable, CoverageResult, ElementType, FlashlightResult, NetElement } from './api';
 import { HAS_DIAGRAM, STATUSES, TYPE_STYLE, elementColor, isEmptyDiagram } from './elementTypes';
 import BoxEditor from './components/BoxEditor';
@@ -15,13 +16,18 @@ type Mode =
   | { kind: 'coverage' }
   | { kind: 'budget' }
   | { kind: 'poles' }
-  | { kind: 'flashlight' };
+  | { kind: 'flashlight' }
+  | { kind: 'editCable' };
 
 const DEFAULT_CENTER: [number, number] = [
   Number(import.meta.env.VITE_MAP_LAT ?? -34.6037),
   Number(import.meta.env.VITE_MAP_LNG ?? -58.3816),
 ];
 const SNAP_TO_POLE_M = 15;
+
+const vertexIcon = L.divIcon({ className: '', html: '<div class="cable-vertex"></div>', iconSize: [14, 14], iconAnchor: [7, 7] });
+const vertexActiveIcon = L.divIcon({ className: '', html: '<div class="cable-vertex active"></div>', iconSize: [16, 16], iconAnchor: [8, 8] });
+const midIcon = L.divIcon({ className: '', html: '<div class="cable-mid"></div>', iconSize: [10, 10], iconAnchor: [5, 5] });
 
 function distM(a: { lat: number; lng: number }, b: { lat: number; lng: number }) {
   const r = (d: number) => (d * Math.PI) / 180;
@@ -77,6 +83,8 @@ export default function App() {
   const [coverage, setCoverage] = useState<{ lat: number; lng: number; result: CoverageResult } | null>(null);
   const [editing, setEditing] = useState<NetElement | null>(null);
   const [flash, setFlash] = useState<FlashlightResult | null>(null);
+  const [editCable, setEditCable] = useState<Cable | null>(null);
+  const [editVertex, setEditVertex] = useState<number | null>(null);
   const [showPoles, setShowPoles] = useState(true);
   const fileRef = useRef<HTMLInputElement>(null);
   const [importType, setImportType] = useState<'POSTE' | 'CLIENTE' | 'CTO'>('POSTE');
@@ -111,6 +119,53 @@ export default function App() {
     setInfo(null);
     if (m.kind !== 'flashlight') setFlash(null);
     setGuide(null);
+    setEditCable(null);
+    setEditVertex(null);
+  };
+
+  const onCableClick = (c: Cable) => {
+    if (mode.kind !== 'editCable') return;
+    setEditCable(c);
+    setEditVertex(null);
+  };
+
+  const moveVertex = (i: number, coord: [number, number]) => {
+    setEditCable(prev => prev ? { ...prev, coordinates: prev.coordinates.map((c, idx) => idx === i ? coord : c) } : prev);
+    setEditVertex(i);
+  };
+
+  const insertVertex = (i: number, coord: [number, number]) => {
+    setEditCable(prev => {
+      if (!prev) return prev;
+      const coords = prev.coordinates.slice();
+      coords.splice(i + 1, 0, coord);
+      return { ...prev, coordinates: coords };
+    });
+    setEditVertex(i + 1);
+  };
+
+  const removeVertex = () => {
+    if (editVertex == null) return;
+    setEditCable(prev => {
+      if (!prev || prev.coordinates.length <= 2) return prev;
+      const coords = prev.coordinates.slice();
+      coords.splice(editVertex, 1);
+      return { ...prev, coordinates: coords };
+    });
+    setEditVertex(null);
+  };
+
+  const saveCableEdit = async () => {
+    if (!editCable) return;
+    try {
+      await api.updateCable(editCable.id, { coordinates: editCable.coordinates });
+      setEditCable(null);
+      setEditVertex(null);
+      await reload();
+      setInfo('Cable actualizado');
+    } catch (err) {
+      fail(err);
+    }
   };
 
   const onMapClick = async (lat: number, lng: number) => {
@@ -274,6 +329,7 @@ export default function App() {
           <h2>Herramientas</h2>
           <button className={mode.kind === 'select' ? 'active' : ''} onClick={() => switchMode({ kind: 'select' })}>Seleccionar</button>
           <button className={mode.kind === 'cable' ? 'active' : ''} onClick={() => switchMode({ kind: 'cable' })}>Trazar cable</button>
+          <button className={mode.kind === 'editCable' ? 'active' : ''} onClick={() => switchMode({ kind: 'editCable' })}>Editar cable</button>
           <button className={mode.kind === 'flashlight' ? 'active' : ''} onClick={() => switchMode({ kind: 'flashlight' })}>🔦 Linterna</button>
           <button className={mode.kind === 'coverage' ? 'active' : ''} onClick={() => switchMode({ kind: 'coverage' })}>Viabilidad</button>
           <button className={mode.kind === 'budget' ? 'active' : ''} onClick={() => switchMode({ kind: 'budget' })}>Presupuesto óptico</button>
@@ -404,6 +460,23 @@ export default function App() {
               )}
             </>
           )}
+          {mode.kind === 'editCable' && (
+            <>
+              <p>Haz clic en un cable para editarlo. Arrastra los <b>puntos naranjas</b> para moverlos y haz clic en los <b>puntos blancos</b> entre vértices para añadir uno nuevo.</p>
+              {editCable ? (
+                <div className="result ok">
+                  <b>{editCable.name}</b> · {editCable.coordinates.length} vértices
+                  <div className="row">
+                    <button className="primary" onClick={saveCableEdit}>Guardar</button>
+                    <button disabled={editVertex == null} onClick={removeVertex}>Quitar vértice</button>
+                    <button onClick={() => { setEditCable(null); setEditVertex(null); }}>Cancelar</button>
+                  </div>
+                </div>
+              ) : (
+                <p className="muted">Ningún cable seleccionado.</p>
+              )}
+            </>
+          )}
           {mode.kind === 'budget' && <BudgetPanel />}
           {mode.kind === 'poles' && (
             <>
@@ -455,9 +528,10 @@ export default function App() {
 
           {cables.map(c => (
             <Polyline key={c.id} positions={c.coordinates.map(([lng, lat]) => [lat, lng])}
+              eventHandlers={{ click: () => onCableClick(c) }}
               pathOptions={{
-                color: litCables.has(c.id) ? '#eab308' : c.fiber_count >= 48 ? '#1d4ed8' : '#0ea5e9',
-                weight: c.fiber_count >= 48 ? 5 : c.fiber_count === 1 ? 2 : 3,
+                color: editCable?.id === c.id ? '#f97316' : litCables.has(c.id) ? '#eab308' : c.fiber_count >= 48 ? '#1d4ed8' : '#0ea5e9',
+                weight: editCable?.id === c.id ? 5 : c.fiber_count >= 48 ? 5 : c.fiber_count === 1 ? 2 : 3,
                 opacity: flash && !litCables.has(c.id) ? 0.35 : 1,
               }}>
               <Tooltip sticky>{c.name} · {c.fiber_count} FO · {Math.round(c.length_m)} m</Tooltip>
@@ -466,11 +540,33 @@ export default function App() {
                   <b>{c.name}</b><br />{c.fiber_count} hilos · {Math.round(c.length_m)} m<br />
                   {elementById.get(c.from_element_id ?? -1)?.name} → {elementById.get(c.to_element_id ?? -1)?.name}<br />
                   {Array.isArray(c.properties?.postes) && <>Postes: {(c.properties.postes as string[]).join(', ')}<br /></>}
+                  <button onClick={() => { void api.pointsToPoles(c.id).then(r => { setInfo(`Postes creados: ${r.created}`); reload(); }).catch(fail); }}>Crear postes desde puntos</button>
                   <button className="danger" onClick={() => remove(() => api.deleteCable(c.id))}>Eliminar cable</button>
                 </Popup>
               )}
             </Polyline>
           ))}
+
+          {editCable && (
+            <>
+              <Polyline positions={editCable.coordinates.map(([lng, lat]) => [lat, lng])}
+                pathOptions={{ color: '#f97316', weight: 5, dashArray: '6 6' }} interactive={false} />
+              {editCable.coordinates.slice(0, -1).map((c, i) => {
+                const n = editCable.coordinates[i + 1];
+                const mid: [number, number] = [(c[0] + n[0]) / 2, (c[1] + n[1]) / 2];
+                return <Marker key={`mid-${i}`} position={[mid[1], mid[0]]} icon={midIcon}
+                  eventHandlers={{ click: () => insertVertex(i, mid) }} />;
+              })}
+              {editCable.coordinates.map((c, i) => (
+                <Marker key={`v-${i}`} position={[c[1], c[0]]} icon={editVertex === i ? vertexActiveIcon : vertexIcon}
+                  draggable
+                  eventHandlers={{
+                    click: () => setEditVertex(i),
+                    dragend: (e) => { const m = e.target as unknown as L.Marker; const ll = m.getLatLng(); moveVertex(i, [ll.lng, ll.lat]); },
+                  }} />
+              ))}
+            </>
+          )}
 
           {draft && <Polyline positions={draft.points.map(([lng, lat]) => [lat, lng])} pathOptions={{ color: '#f97316', dashArray: '6 6' }} />}
           {(guide || routePreview || noPoles) && (

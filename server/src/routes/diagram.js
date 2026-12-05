@@ -1,4 +1,4 @@
-import { query } from '../db.js';
+import { query, tx } from '../db.js';
 import { loadNetwork, networkSignal, illuminate, endKey, parseKey } from '../light.js';
 
 const KINDS = ['fiber', 'splitter_in', 'splitter_out', 'equipment'];
@@ -10,6 +10,45 @@ function validEquipmentPort(eq, port) {
   if (eq.kind === 'ODF') return (port >= 1 && port <= eq.ports) || (port > 1000 && port <= 1000 + eq.ports);
   if (eq.kind === 'OLT') return port >= 1 && port <= eq.slots * eq.ports;
   return port === 1;
+}
+
+// ---------- Validación compartida (conexión única y múltiple) ----------
+
+/** Reglas de coherencia entre dos extremos dentro del mismo elemento. */
+export function coherenceError(ak, ai, ap, bk, bi, bp) {
+  if (ak === bk && ai === bi && ap === bp) return 'No se puede conectar un extremo consigo mismo';
+  if (ak === 'splitter_out' && bk === 'splitter_out') return 'No se pueden unir dos salidas de splitter';
+  if (ak === 'splitter_in' && bk === 'splitter_in') return 'No se pueden unir dos entradas de splitter';
+  if (ak.startsWith('splitter') && bk.startsWith('splitter') && ai === bi) return 'No se puede conectar un splitter consigo mismo';
+  if (ak === 'equipment' && bk === 'equipment' && ai === bi) return 'No se puede conectar un equipo consigo mismo';
+  return null;
+}
+
+/** El extremo (kind,id,port) debe pertenecer a este elemento y tener puerto válido. */
+async function endBelongsTo(elementId, k, i, p) {
+  if (k === 'fiber') {
+    const { rowCount } = await query(
+      `SELECT 1 FROM fibers f JOIN cables c ON c.id = f.cable_id
+        WHERE f.id = $2 AND (c.from_element_id = $1 OR c.to_element_id = $1)`, [elementId, i]);
+    return rowCount > 0;
+  }
+  if (k === 'equipment') {
+    const eq = (await query('SELECT * FROM equipment WHERE id = $1 AND element_id = $2', [i, elementId])).rows[0];
+    return !!eq && validEquipmentPort(eq, p);
+  }
+  const { rowCount } = await query(
+    `SELECT 1 FROM splitters WHERE id = $2 AND element_id = $1 AND ($3::int = 0 OR $3::int <= ratio)`,
+    [elementId, i, k === 'splitter_out' ? p : 0]);
+  return rowCount > 0;
+}
+
+/** True si el extremo aún no está conectado dentro del elemento. */
+async function endIsFree(elementId, k, i, p) {
+  const { rowCount } = await query(
+    `SELECT 1 FROM connections WHERE element_id = $1 AND
+       ((a_kind = $2 AND a_id = $3 AND a_port = $4) OR (b_kind = $2 AND b_id = $3 AND b_port = $4))`,
+    [elementId, k, i, p]);
+  return rowCount === 0;
 }
 
 /**
@@ -226,6 +265,105 @@ export default async function diagramRoutes(app) {
     const fiberIds = ends.filter(e => e[0] === 'fiber').map(e => e[1]);
     if (fiberIds.length) await query(`UPDATE fibers SET status='ocupado' WHERE id = ANY($1)`, [fiberIds]);
     return reply.code(201).send(rows[0]);
+  });
+
+  // Conexión múltiple: conecta varios pares de extremos en una sola transacción.
+  app.post('/elements/:id/connections/batch', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['pairs'],
+        properties: {
+          kind: { type: 'string', enum: ['fusion', 'conector'] },
+          pairs: {
+            type: 'array', minItems: 1, maxItems: 500,
+            items: {
+              type: 'object',
+              required: ['a_kind', 'a_id', 'b_kind', 'b_id'],
+              properties: {
+                a_kind: { type: 'string', enum: KINDS },
+                a_id: { type: 'integer' },
+                a_port: { type: 'integer' },
+                b_kind: { type: 'string', enum: KINDS },
+                b_id: { type: 'integer' },
+                b_port: { type: 'integer' },
+              },
+            },
+          },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const b = req.body;
+    const elementId = Number(req.params.id);
+    const bad = msg => reply.code(400).send({ error: msg });
+    const pairs = b.pairs.map((p, idx) => ({
+      idx,
+      a: [p.a_kind, p.a_id, p.a_port ?? 0],
+      c: [p.b_kind, p.b_id, p.b_port ?? 0],
+    }));
+
+    // Validar coherencia, pertenencia y libertad de cada extremo antes de insertar.
+    const seen = new Set();
+    for (const { idx, a, c } of pairs) {
+      const err = coherenceError(...a, ...c);
+      if (err) return bad(`Par ${idx + 1}: ${err}`);
+      for (const [k, i, p] of [a, c]) {
+        if (!(await endBelongsTo(elementId, k, i, p))) {
+          return bad(`Par ${idx + 1}: el extremo ${k}#${i}:${p} no pertenece a esta caja`);
+        }
+        const key = `${k}:${i}:${p}`;
+        if (seen.has(key)) return bad(`Par ${idx + 1}: el extremo ${k}#${i}:${p} se repite`);
+        seen.add(key);
+        if (!(await endIsFree(elementId, k, i, p))) {
+          return reply.code(409).send({ error: `Par ${idx + 1}: el extremo ${k}#${i}:${p} ya está conectado` });
+        }
+      }
+    }
+
+    const kind = b.kind ?? 'fusion';
+    const created = [];
+    await tx(async (c) => {
+      for (const { a, c: cc } of pairs) {
+        const { rows } = await c.query(
+          `INSERT INTO connections (element_id, a_kind, a_id, a_port, b_kind, b_id, b_port, kind)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+           RETURNING id, a_kind, a_id, a_port, b_kind, b_id, b_port, kind`,
+          [elementId, ...a, ...cc, kind]);
+        created.push(rows[0]);
+      }
+      const fiberIds = [...new Set(pairs.flatMap(({ a, c }) => [a, c])
+        .filter(e => e[0] === 'fiber').map(e => e[1]))];
+      if (fiberIds.length) await c.query(`UPDATE fibers SET status='ocupado' WHERE id = ANY($1)`, [fiberIds]);
+    });
+    return reply.code(201).send(created);
+  });
+
+  // Desconexión múltiple por ids.
+  app.post('/connections/disconnect-batch', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['ids'],
+        properties: { ids: { type: 'array', items: { type: 'integer' }, minItems: 1, maxItems: 500 } },
+      },
+    },
+  }, async (req, reply) => {
+    await tx(async (c) => {
+      for (const id of req.body.ids) {
+        const { rows } = await c.query('DELETE FROM connections WHERE id=$1 RETURNING *', [id]);
+        const conn = rows[0];
+        if (!conn) continue;
+        const fiberIds = [conn.a_kind === 'fiber' && conn.a_id, conn.b_kind === 'fiber' && conn.b_id].filter(Boolean);
+        if (fiberIds.length) {
+          await c.query(
+            `UPDATE fibers f SET status='libre' WHERE f.id = ANY($1) AND NOT EXISTS (
+               SELECT 1 FROM connections x WHERE (x.a_kind='fiber' AND x.a_id=f.id) OR (x.b_kind='fiber' AND x.b_id=f.id))`,
+            [fiberIds]);
+        }
+      }
+    });
+    return reply.code(204).send();
   });
 
   app.delete('/connections/:id', async (req, reply) => {

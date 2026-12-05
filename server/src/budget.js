@@ -4,8 +4,12 @@ export const SPLITTER_LOSS_DB = { 2: 3.7, 4: 7.3, 8: 10.5, 16: 13.7, 32: 17.1, 6
 export const PON_CLASSES = {
   'GPON B+': { txMin: 1.5, rxSens: -28 },
   'GPON C+': { txMin: 3, rxSens: -32 },
-  'XGS-PON N1': { txMin: 2, rxSens: -28 },
+  'XGS-PON': { txMin: 2, rxSens: -28 },
+  'EPON': { txMin: 2, rxSens: -27 }, // 1000BASE-PX20 (valores típicos)
 };
+
+// Nombres anteriores/alternativos, para no romper datos ya guardados.
+const PON_ALIASES = { 'XGS-PON N1': 'XGS-PON' };
 
 /**
  * @param {object} p
@@ -31,7 +35,8 @@ export function linkBudget(p) {
   }, 0);
   const margin = p.marginDb ?? 3;
   const total = fiberLoss + fusionLoss + connectorLoss + splitterLoss + margin;
-  const cls = PON_CLASSES[p.ponClass || 'GPON B+'];
+  const name = p.ponClass || 'GPON B+';
+  const cls = PON_CLASSES[name] ?? PON_CLASSES[PON_ALIASES[name]];
   if (!cls) throw new Error(`Clase PON desconocida: ${p.ponClass}`);
   const available = cls.txMin - cls.rxSens;
   const rxPower = cls.txMin - (total - margin);

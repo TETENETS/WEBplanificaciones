@@ -18,6 +18,16 @@ import exportRoutes from './routes/export.js';
 
 const app = Fastify({ logger: { level: process.env.LOG_LEVEL || 'info' } });
 
+// Protección opcional de escritura (POST/PUT/PATCH/DELETE) con la cabecera X-API-Key.
+if (config.apiKey) {
+  app.addHook('preHandler', async (req, reply) => {
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+      const key = req.headers['x-api-key'];
+      if (key !== config.apiKey) return reply.code(401).send({ error: 'API key inválida o ausente' });
+    }
+  });
+}
+
 await app.register(cors, { origin: config.corsOrigin });
 
 // Healthcheck (Easypanel / Docker)

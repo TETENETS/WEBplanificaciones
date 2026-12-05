@@ -33,7 +33,8 @@ export default async function analysisRoutes(app) {
        SELECT e.id, e.name, e.status, ST_X(e.geom) AS lng, ST_Y(e.geom) AS lat,
               ROUND(ST_Distance(e.geom::geography, p.g)::numeric, 1)::float8 AS distance_m,
               COALESCE((SELECT SUM(s.ratio) FROM splitters s WHERE s.element_id = e.id
-                         AND s.level = (SELECT MAX(level) FROM splitters WHERE element_id = e.id)), 0)::int AS capacity,
+                         AND s.allows_client = true
+                          AND s.level = (SELECT MAX(level) FROM splitters WHERE element_id = e.id AND allows_client = true)), 0)::int AS capacity,
               (SELECT COUNT(*) FROM clients c WHERE c.element_id = e.id)::int AS used
          FROM elements e, p
         WHERE e.type = 'CTO' AND ST_DWithin(e.geom::geography, p.g, $3)

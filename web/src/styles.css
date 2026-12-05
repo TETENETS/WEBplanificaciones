@@ -139,6 +139,13 @@ table.props td:first-child { color: var(--muted); text-transform: capitalize; }
 .tool-group:last-child { border-right: 0; }
 .tg-label { color: #94a3b8; font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }
 button.flash-on { background: #facc15; border-color: #eab308; color: #422006; }
+.toolbar { display: flex; gap: 6px; flex-wrap: wrap; padding: 8px 14px; background: #1e293b; border-bottom: 1px solid #334155; }
+.toolbar button { padding: 6px 10px; }
+.batch-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 6px 14px; background: #0f172a; border-bottom: 1px solid #334155; font-size: 13px; }
+.end.batch { stroke: #22c55e; stroke-width: 3; }
+.cable-vertex { width: 100%; height: 100%; border-radius: 50%; background: #f97316; border: 2px solid #fff; box-shadow: 0 1px 3px #0009; cursor: grab; }
+.cable-vertex.active { background: #dc2626; }
+.cable-mid { width: 100%; height: 100%; border-radius: 50%; background: #fff; border: 2px solid #f97316; cursor: crosshair; }
 
 /* Señal y linterna en el diagrama */
 .end.lit { fill: #22c55e; stroke: #14532d; }

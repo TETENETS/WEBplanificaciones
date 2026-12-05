@@ -77,8 +77,84 @@ export default async function cablesRoutes(app) {
     return reply.code(201).send(cable);
   });
 
+  // Edición post-creación: actualiza nombre, atenuación, extremos, datos o geometría.
+  app.patch('/cables/:id', {
+    schema: {
+      body: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', minLength: 1 },
+          attenuation_db_km: { type: 'number' },
+          from_element_id: { type: 'integer' },
+          to_element_id: { type: 'integer' },
+          properties: { type: 'object' },
+          coordinates: { type: 'array', items: { type: 'array', items: { type: 'number' } } },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const b = req.body || {};
+    const sets = [];
+    const args = [];
+    if (b.name !== undefined) { args.push(b.name); sets.push(`name = $${args.length}`); }
+    if (b.attenuation_db_km !== undefined) { args.push(b.attenuation_db_km); sets.push(`attenuation_db_km = $${args.length}`); }
+    if (b.from_element_id !== undefined) { args.push(b.from_element_id); sets.push(`from_element_id = $${args.length}`); }
+    if (b.to_element_id !== undefined) { args.push(b.to_element_id); sets.push(`to_element_id = $${args.length}`); }
+    if (b.properties !== undefined) { args.push(b.properties); sets.push(`properties = $${args.length}`); }
+    if (Array.isArray(b.coordinates) && b.coordinates.length >= 2) {
+      args.push(JSON.stringify({ type: 'LineString', coordinates: b.coordinates }));
+      sets.push(`geom = ST_SetSRID(ST_GeomFromGeoJSON($${args.length}), 4326)`);
+    }
+    if (!sets.length) return reply.code(400).send({ error: 'Sin campos para actualizar' });
+    args.push(req.params.id);
+    const { rows } = await query(`UPDATE cables SET ${sets.join(', ')} WHERE id = $${args.length} RETURNING ${COLS}`, args);
+    if (!rows[0]) return reply.code(404).send({ error: 'No encontrado' });
+    return rows[0];
+  });
+
+  // Convierte los vértices intermedios del cable en postes (elementos POSTE), sin alterar el trazado.
+  app.post('/cables/:id/points-to-poles', async (req, reply) => {
+    const { rows } = await query(
+      `SELECT ST_AsGeoJSON(geom)::json AS g FROM cables WHERE id = $1`, [req.params.id]);
+    const cable = rows[0];
+    if (!cable) return reply.code(404).send({ error: 'No encontrado' });
+    const coords = cable.g?.coordinates;
+    if (!Array.isArray(coords) || coords.length < 3) {
+      return reply.code(422).send({ error: 'El cable no tiene puntos intermedios' });
+    }
+    let created = 0;
+    await tx(async (c) => {
+      for (let i = 1; i < coords.length - 1; i++) {
+        const [lng, lat] = coords[i];
+        const name = `P-C${req.params.id}-${i}`;
+        // No duplica postes que ya existan a menos de 3 m.
+        const dup = await c.query(
+          `SELECT 1 FROM elements
+            WHERE type='POSTE' AND ST_DWithin(geom::geography, ST_SetSRID(ST_MakePoint($1,$2),4326)::geography, 3) LIMIT 1`,
+          [lng, lat]);
+        if (dup.rowCount) continue;
+        await c.query(
+          `INSERT INTO elements (type, name, status, properties, geom)
+           VALUES ('POSTE', $1, 'implantado', $2, ST_SetSRID(ST_MakePoint($3,$4),4326))`,
+          [name, {}, lng, lat]);
+        created++;
+      }
+    });
+    return { created };
+  });
+
   app.delete('/cables/:id', async (req, reply) => {
-    await query('DELETE FROM cables WHERE id=$1', [req.params.id]);
+    await tx(async (c) => {
+      // Al borrar el cable sus hilos se eliminan en cascada; hay que limpiar antes las
+      // conexiones lógicas que apuntan a esos hilos para no dejar referencias huérfanas.
+      await c.query(
+        `DELETE FROM connections WHERE
+           (a_kind = 'fiber' AND a_id IN (SELECT id FROM fibers WHERE cable_id = $1))
+           OR (b_kind = 'fiber' AND b_id IN (SELECT id FROM fibers WHERE cable_id = $1))`,
+        [req.params.id],
+      );
+      await c.query('DELETE FROM cables WHERE id=$1', [req.params.id]);
+    });
     return reply.code(204).send();
   });
 }

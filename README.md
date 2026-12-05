@@ -86,6 +86,7 @@ y `cd web && npm i && npm run dev` (http://localhost:5173). Pruebas: `cd server 
 Node.js 22 + Fastify · PostgreSQL 16 + PostGIS · React + TypeScript + Vite + Leaflet. Un solo contenedor sirve la API
 (`/api/v1`) y la web en el mismo puerto.
 
-Rutas principales de la API: `elements`, `cables`, `elements/:id/diagram`, `elements/:id/equipment`,
-`elements/:id/splitters`, `elements/:id/connections`, `flashlight`, `routes/auto`, `poles/import`,
-`export/map.kml`, `export/map.kmz`, `coverage`, `budget`.
+Rutas principales de la API: `elements`, `cables` (con `PATCH /cables/:id` y `POST /cables/:id/points-to-poles`),
+`elements/:id/diagram`, `elements/:id/equipment`, `elements/:id/splitters`, `elements/:id/connections`
+(con `POST .../connections/batch` y `POST /connections/disconnect-batch`), `flashlight`, `routes/auto`,
+`poles/import`, `export/map.kml`, `export/map.kmz`, `coverage`, `budget`.

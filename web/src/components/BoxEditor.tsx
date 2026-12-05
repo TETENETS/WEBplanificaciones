@@ -78,6 +78,11 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData }:
   const [flashMode, setFlashMode] = useState(false);
   const [direction, setDirection] = useState<'down' | 'up'>('down');
   const [flash, setFlash] = useState<FlashlightResult | null>(null);
+  const [toolModal, setToolModal] = useState<'equipment' | 'splitter' | 'flashlight' | 'batch' | null>(null);
+  const [batchMode, setBatchMode] = useState(false);
+  const [batchKind, setBatchKind] = useState<'fusion' | 'conector'>('fusion');
+  const [batchA, setBatchA] = useState<End[]>([]);
+  const [batchB, setBatchB] = useState<End[]>([]);
   const svgRef = useRef<SVGSVGElement>(null);
 
   const load = useCallback(async () => {
@@ -177,6 +182,11 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData }:
 
   const clickEnd = async (e: End) => {
     setSel(null);
+    if (batchMode) {
+      if (batchA.length === batchB.length) setBatchA(s => [...s, e]);
+      else setBatchB(s => [...s, e]);
+      return;
+    }
     if (flashMode) { runFlash(e); return; }
     if (!pending) { setPending(e); return; }
     if (endKey(pending) === endKey(e)) { setPending(null); return; }
@@ -192,6 +202,26 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData }:
     } catch (er) {
       setErr((er as Error).message);
       setPending(null);
+    }
+  };
+
+  const runBatch = async () => {
+    if (!batchA.length || batchA.length !== batchB.length) return;
+    try {
+      await api.connectBatch(element.id,
+        batchA.map((a, i) => ({
+          a_kind: a.kind, a_id: a.id, a_port: a.port,
+          b_kind: batchB[i].kind, b_id: batchB[i].id, b_port: batchB[i].port,
+        })),
+        batchKind,
+      );
+      setBatchA([]);
+      setBatchB([]);
+      setBatchMode(false);
+      setFlash(null);
+      await load();
+    } catch (er) {
+      setErr((er as Error).message);
     }
   };
 
@@ -286,7 +316,8 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData }:
     const lit = sk in d!.signal;
     const inFlash = flash && sk in flash.ends;
     const isPending = pending && endKey(pending) === k;
-    const cls = ['end', connectedKeys.has(k) ? 'connected' : '', lit ? 'lit' : '', inFlash ? 'flash' : '', isPending ? 'pending' : ''].join(' ');
+    const inBatch = batchA.some(x => endKey(x) === k) || batchB.some(x => endKey(x) === k);
+    const cls = ['end', connectedKeys.has(k) ? 'connected' : '', lit ? 'lit' : '', inFlash ? 'flash' : '', isPending ? 'pending' : '', inBatch ? 'batch' : ''].join(' ');
     return (
       <circle key={k} cx={p.x} cy={p.y} r={isPending ? 6 : 4.5} className={cls}
         onClick={ev => { ev.stopPropagation(); clickEnd(e); }}>
@@ -295,11 +326,13 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData }:
     );
   };
 
-  const hint = flashMode
-    ? `Linterna: haz clic en un puerto de OLT, un hilo o un splitter para iluminar el recorrido ${direction === 'down' ? 'hacia los clientes' : 'hacia el nodo'}.`
-    : pending
-      ? 'Ahora haz clic en el extremo de destino (o en el mismo para cancelar).'
-      : 'Clic en un extremo y luego en otro para conectar. Arrastra splitters y equipos. Verde relleno = recibe señal.';
+  const hint = batchMode
+    ? `Conexión múltiple (${batchKind}): haz clic en un extremo de origen y luego en su destino; repite por cada par.`
+    : flashMode
+      ? `Linterna: haz clic en un puerto de OLT, un hilo o un splitter para iluminar el recorrido ${direction === 'down' ? 'hacia los clientes' : 'hacia el nodo'}.`
+      : pending
+        ? 'Ahora haz clic en el extremo de destino (o en el mismo para cancelar).'
+        : 'Clic en un extremo y luego en otro para conectar. Arrastra splitters y equipos. Verde relleno = recibe señal.';
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -311,46 +344,133 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData }:
             <button onClick={onClose}>Guardar y cerrar</button>
           </div>
         </header>
-        <div className="toolbar-row">
-          <div className="tool-group">
-            <span className="tg-label">Equipo</span>
-            <select value={eqKind} onChange={e => setEqKind(e.target.value as EquipmentKind)}>
-              {(Object.keys(EQ_LABEL) as EquipmentKind[]).map(k => <option key={k} value={k}>{EQ_LABEL[k]}</option>)}
-            </select>
-            {eqKind === 'OLT' && (
-              <>
-                <label className="inline">Slots<input type="number" min={1} max={16} value={eqSlots} onChange={e => setEqSlots(Number(e.target.value))} /></label>
-                <label className="inline">PON/slot<input type="number" min={1} max={64} value={eqPorts} onChange={e => setEqPorts(Number(e.target.value))} /></label>
-                <label className="inline">dBm<input type="number" step={0.5} value={eqPower} onChange={e => setEqPower(Number(e.target.value))} /></label>
-              </>
-            )}
-            {eqKind === 'ODF' && (
-              <label className="inline">Puertos<input type="number" min={1} max={128} value={eqPorts} onChange={e => setEqPorts(Number(e.target.value))} /></label>
-            )}
-            <button onClick={addEquipment}>+ Equipo</button>
-          </div>
-          <div className="tool-group">
-            <span className="tg-label">Splitter</span>
-            <select value={ratio} onChange={e => setRatio(Number(e.target.value))}>
-              {[2, 4, 8, 16, 32].map(r => <option key={r} value={r}>1:{r}</option>)}
-            </select>
-            <select value={level} onChange={e => setLevel(Number(e.target.value))}>
-              <option value={1}>Nivel 1</option><option value={2}>Nivel 2</option>
-            </select>
-            <label className="inline check"><input type="checkbox" checked={allowsClient} onChange={e => setAllowsClient(e.target.checked)} />Clientes</label>
-            <button onClick={addSplitter}>+ Splitter</button>
-          </div>
-          <div className="tool-group">
-            <button className={flashMode ? 'flash-on' : ''} onClick={() => { setFlashMode(!flashMode); setPending(null); setFlash(null); }}>🔦 Linterna</button>
-            {flashMode && (
-              <select value={direction} onChange={e => { setDirection(e.target.value as 'down' | 'up'); setFlash(null); }}>
-                <option value="down">Hacia clientes</option>
-                <option value="up">Hacia el nodo</option>
-              </select>
-            )}
-            <button className="danger" disabled={!sel} onClick={deleteSelected}>Eliminar selección</button>
-          </div>
+        <div className="toolbar">
+          <button title="Agregar equipo (OLT, ODF, ONU…)" onClick={() => setToolModal('equipment')}>＋ Equipo</button>
+          <button title="Agregar splitter óptico" onClick={() => setToolModal('splitter')}>⧉ Splitter</button>
+          <button className={flashMode ? 'flash-on' : ''} title="Iluminar el recorrido de la luz" onClick={() => setToolModal('flashlight')}>🔦 Linterna</button>
+          <button className={batchMode ? 'flash-on' : ''} title="Conectar varios pares de extremos en bloque" onClick={() => setToolModal('batch')}>⇉ Conexión múltiple</button>
+          <button className="danger" disabled={!sel} title="Eliminar el elemento seleccionado" onClick={deleteSelected}>🗑 Eliminar</button>
         </div>
+
+        {batchMode && (
+          <div className="batch-bar">
+            <b>Conexión múltiple ({batchKind})</b>
+            <span>Origen {batchA.length} · Destino {batchB.length}</span>
+            {batchA.length === batchB.length && batchA.length > 0 ? (
+              <button className="primary" onClick={runBatch}>Conectar {batchA.length} pares</button>
+            ) : (
+              <span>{batchA.length > batchB.length ? 'Ahora selecciona el destino' : 'Ahora selecciona el origen'}</span>
+            )}
+            <button onClick={() => { setBatchA([]); setBatchB([]); setBatchMode(false); }}>Cancelar</button>
+          </div>
+        )}
+
+        {toolModal === 'equipment' && (
+          <div className="modal-backdrop" onClick={() => setToolModal(null)}>
+            <form className="modal form-modal" onClick={e => e.stopPropagation()}
+              onSubmit={e => { e.preventDefault(); addEquipment(); setToolModal(null); }}>
+              <header><h3>Agregar equipo</h3></header>
+              <div className="form-body">
+                <div className="form-grid">
+                  <label className="wide">Tipo
+                    <select value={eqKind} onChange={e => setEqKind(e.target.value as EquipmentKind)}>
+                      {(Object.keys(EQ_LABEL) as EquipmentKind[]).map(k => <option key={k} value={k}>{EQ_LABEL[k]}</option>)}
+                    </select>
+                  </label>
+                  {eqKind === 'OLT' && (
+                    <>
+                      <label>Slots<input type="number" min={1} max={16} value={eqSlots} onChange={e => setEqSlots(Number(e.target.value))} /></label>
+                      <label>PON/slot<input type="number" min={1} max={64} value={eqPorts} onChange={e => setEqPorts(Number(e.target.value))} /></label>
+                      <label>Potencia (dBm)<input type="number" step={0.5} value={eqPower} onChange={e => setEqPower(Number(e.target.value))} /></label>
+                    </>
+                  )}
+                  {eqKind === 'ODF' && (
+                    <label>Puertos<input type="number" min={1} max={128} value={eqPorts} onChange={e => setEqPorts(Number(e.target.value))} /></label>
+                  )}
+                </div>
+              </div>
+              <footer>
+                <button type="button" onClick={() => setToolModal(null)}>Cancelar</button>
+                <button type="submit" className="primary">Agregar</button>
+              </footer>
+            </form>
+          </div>
+        )}
+
+        {toolModal === 'splitter' && (
+          <div className="modal-backdrop" onClick={() => setToolModal(null)}>
+            <form className="modal form-modal" onClick={e => e.stopPropagation()}
+              onSubmit={e => { e.preventDefault(); addSplitter(); setToolModal(null); }}>
+              <header><h3>Agregar splitter</h3></header>
+              <div className="form-body">
+                <div className="form-grid">
+                  <label>Relación
+                    <select value={ratio} onChange={e => setRatio(Number(e.target.value))}>
+                      {[2, 4, 8, 16, 32].map(r => <option key={r} value={r}>1:{r}</option>)}
+                    </select>
+                  </label>
+                  <label>Nivel
+                    <select value={level} onChange={e => setLevel(Number(e.target.value))}>
+                      <option value={1}>Nivel 1</option><option value={2}>Nivel 2</option>
+                    </select>
+                  </label>
+                  <label className="wide check"><input type="checkbox" checked={allowsClient} onChange={e => setAllowsClient(e.target.checked)} /> Permite conexión de clientes</label>
+                </div>
+              </div>
+              <footer>
+                <button type="button" onClick={() => setToolModal(null)}>Cancelar</button>
+                <button type="submit" className="primary">Agregar</button>
+              </footer>
+            </form>
+          </div>
+        )}
+
+        {toolModal === 'flashlight' && (
+          <div className="modal-backdrop" onClick={() => setToolModal(null)}>
+            <div className="modal form-modal" onClick={e => e.stopPropagation()}>
+              <header><h3>🔦 Linterna</h3></header>
+              <div className="form-body">
+                <p className="hint-inline">Activa el modo y haz clic en un puerto de OLT, un hilo o un splitter para iluminar todo el recorrido de la luz.</p>
+                <div className="form-grid">
+                  <label>Dirección
+                    <select value={direction} onChange={e => setDirection(e.target.value as 'down' | 'up')}>
+                      <option value="down">Hacia los clientes</option>
+                      <option value="up">Hacia el nodo</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+              <footer>
+                <button type="button" onClick={() => setToolModal(null)}>Cancelar</button>
+                <button className="primary" onClick={() => { setPending(null); setBatchMode(false); setFlash(null); setFlashMode(true); setToolModal(null); }}>Activar</button>
+                {flashMode && <button onClick={() => { setFlashMode(false); setFlash(null); setToolModal(null); }}>Apagar</button>}
+              </footer>
+            </div>
+          </div>
+        )}
+
+        {toolModal === 'batch' && (
+          <div className="modal-backdrop" onClick={() => setToolModal(null)}>
+            <div className="modal form-modal" onClick={e => e.stopPropagation()}>
+              <header><h3>⇉ Conexión múltiple</h3></header>
+              <div className="form-body">
+                <p className="hint-inline">Conecta varios pares de extremos en bloque: alterna haciendo clic en un extremo de origen y luego en su destino, y repite por cada par.</p>
+                <div className="form-grid">
+                  <label>Tipo
+                    <select value={batchKind} onChange={e => setBatchKind(e.target.value as 'fusion' | 'conector')}>
+                      <option value="fusion">Fusión</option>
+                      <option value="conector">Conector</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+              <footer>
+                <button type="button" onClick={() => setToolModal(null)}>Cancelar</button>
+                <button className="primary" onClick={() => { setPending(null); setFlash(null); setFlashMode(false); setBatchA([]); setBatchB([]); setBatchMode(true); setToolModal(null); }}>Iniciar selección</button>
+              </footer>
+            </div>
+          </div>
+        )}
 
         {err && <div className="error" onClick={() => setErr(null)}>{err}</div>}
         <p className="hint">{hint}</p>
