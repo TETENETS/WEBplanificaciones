@@ -5,3 +5,7 @@
 .env
 *.md
 !README.md
+# Documentación y motor OSRM: no se necesitan para construir la app.
+# Reducen el contexto de build (~100 MB menos) y evitan agotar la RAM del builder.
+manuales
+osrm

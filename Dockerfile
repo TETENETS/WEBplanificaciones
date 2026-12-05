@@ -3,7 +3,9 @@
 FROM node:22-alpine AS web
 WORKDIR /web
 COPY web/package*.json ./
-RUN npm ci --no-audit --no-fund
+# Limita el heap de V8 y las descargas paralelas para que `npm ci` no agote
+# la RAM del servidor de build (evita el fallo "exit code: 152" por falta de memoria).
+RUN NODE_OPTIONS="--max-old-space-size=512" npm_config_maxsockets=2 npm ci --no-audit --no-fund
 COPY web/ ./
 # Variables opcionales de compilación (centro del mapa / proveedor de teselas)
 ARG VITE_MAP_LAT
@@ -15,7 +17,7 @@ RUN npm run build
 FROM node:22-alpine AS deps
 WORKDIR /app
 COPY server/package*.json ./
-RUN npm ci --omit=dev --no-audit --no-fund
+RUN NODE_OPTIONS="--max-old-space-size=512" npm_config_maxsockets=2 npm ci --omit=dev --no-audit --no-fund
 
 # ---------- 3) Imagen final ----------
 FROM node:22-alpine
