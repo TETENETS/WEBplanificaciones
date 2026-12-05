@@ -36,17 +36,29 @@ function distM(a: { lat: number; lng: number }, b: { lat: number; lng: number })
   return 2 * 6371008.8 * Math.asin(Math.sqrt(h));
 }
 
-function FitToData({ elements }: { elements: NetElement[] }) {
+function FitToData({ elements, mapCenter, loaded, configLoaded }: {
+  elements: NetElement[];
+  mapCenter: [number, number] | null;
+  loaded: boolean;
+  configLoaded: boolean;
+}) {
   const map = useMap();
   const [done, setDone] = useState(false);
   useEffect(() => {
-    if (done || !elements.length) return;
-    const lats = elements.map(e => e.lat);
-    const lngs = elements.map(e => e.lng);
-    const b: LatLngBoundsExpression = [[Math.min(...lats), Math.min(...lngs)], [Math.max(...lats), Math.max(...lngs)]];
-    map.fitBounds(b, { padding: [40, 40], maxZoom: 18 });
-    setDone(true);
-  }, [elements, done, map]);
+    if (done || !loaded) return;
+    // Si hay elementos en la red, encuadra el mapa para mostrarlos todos.
+    if (elements.length) {
+      const lats = elements.map(e => e.lat);
+      const lngs = elements.map(e => e.lng);
+      const b: LatLngBoundsExpression = [[Math.min(...lats), Math.min(...lngs)], [Math.max(...lats), Math.max(...lngs)]];
+      map.fitBounds(b, { padding: [40, 40], maxZoom: 18 });
+      setDone(true);
+    } else if (configLoaded) {
+      // Base vacía: centra en MAP_CENTER si está configurado.
+      if (mapCenter) map.setView(mapCenter, 15);
+      setDone(true);
+    }
+  }, [elements, mapCenter, loaded, configLoaded, done, map]);
   return null;
 }
 
@@ -63,8 +75,10 @@ function download(path: string) {
 
 export default function App() {
   const [config, setConfig] = useState<AppConfig>({ googleMapsKey: null, mapCenter: null });
+  const [configLoaded, setConfigLoaded] = useState(false);
   const [elements, setElements] = useState<NetElement[]>([]);
   const [cables, setCables] = useState<Cable[]>([]);
+  const [loaded, setLoaded] = useState(false);
   const [mode, setMode] = useState<Mode>({ kind: 'select' });
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
@@ -94,6 +108,7 @@ export default function App() {
       const [e, c] = await Promise.all([api.elements(), api.cables()]);
       setElements(e);
       setCables(c);
+      setLoaded(true);
       setError(null);
     } catch (err) {
       setError((err as Error).message);
@@ -101,7 +116,7 @@ export default function App() {
   }, []);
   useEffect(() => {
     reload();
-    api.config().then(setConfig).catch(() => {});
+    api.config().then(c => { setConfig(c); setConfigLoaded(true); }).catch(() => setConfigLoaded(true));
   }, [reload]);
 
   const elementById = useMemo(() => new Map(elements.map(e => [e.id, e])), [elements]);
@@ -517,7 +532,7 @@ export default function App() {
         <MapContainer center={config.mapCenter ?? DEFAULT_CENTER} zoom={15} doubleClickZoom={false}
           style={{ height: '100%', width: '100%' }}>
           <BaseLayers googleKey={config.googleMapsKey} onFallback={setInfo} />
-          <FitToData elements={elements} />
+          <FitToData elements={elements} mapCenter={config.mapCenter} loaded={loaded} configLoaded={configLoaded} />
           <ClickHandler onClick={onMapClick} />
 
           {/* halo de linterna debajo de los cables */}
