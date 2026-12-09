@@ -10,7 +10,7 @@ import {
 } from '../api';
 import { HAS_DIAGRAM, TYPE_STYLE } from '../elementTypes';
 import { tiaColor } from '../tia598';
-import { IconRefresh, IconUnifilar } from './Icons';
+import { IconMaximize, IconRefresh, IconRestore, IconUnifilar } from './Icons';
 
 interface UnifilarModalProps {
   ponClass: string;
@@ -645,10 +645,54 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
   const [showGuide, setShowGuide] = useState<boolean>(true);
   const [selectedOltKey, setSelectedOltKey] = useState<string>('all');
   const [zoom, setZoom] = useState<number>(1);
-  const [nodePosMap, setNodePosMap] = useState<Record<ViewMode, Record<number, { x: number; y: number }>>>(() => ({
+  const [uiPrefs, setUiPrefs] = useState<{
+    showKpis: boolean;
+    showSheetBar: boolean;
+    showHint: boolean;
+    guideCollapsed: boolean;
+    fullscreen: boolean;
+  }>(() => {
+    const saved = readJsonStorage<Partial<{
+      showKpis: boolean;
+      showSheetBar: boolean;
+      showHint: boolean;
+      guideCollapsed: boolean;
+      fullscreen: boolean;
+    }>>('fttx:unifilar-ui', {});
+    return {
+      showKpis: saved.showKpis !== false,
+      showSheetBar: saved.showSheetBar !== false,
+      showHint: saved.showHint !== false,
+      guideCollapsed: !!saved.guideCollapsed,
+      fullscreen: !!saved.fullscreen,
+    };
+  });
+  const [collapsedGuideBoxes, setCollapsedGuideBoxes] = useState<Record<number, boolean>>({});
+  const [isPanning, setIsPanning] = useState<boolean>(false);
+  const panRef = useRef<{ startX: number; startY: number; scrollLeft: number; scrollTop: number; moved: boolean } | null>(null);
+  const updateUi = useCallback((patch: Partial<typeof uiPrefs>) => {
+    setUiPrefs(prev => {
+      const next = { ...prev, ...patch };
+      try {
+        localStorage.setItem('fttx:unifilar-ui', JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  }, []);
+  const [nodePosMap, setNodePosMap] = useState<Record<string, Record<number, { x: number; y: number }>>>(() => ({
     detailed: readJsonStorage<Record<number, { x: number; y: number }>>('fttx:unifilar-pos:detailed', {}),
     summary: readJsonStorage<Record<number, { x: number; y: number }>>('fttx:unifilar-pos:summary', {}),
+    'detailed:cascade': readJsonStorage<Record<number, { x: number; y: number }>>('fttx:unifilar-pos:detailed:cascade', {}),
+    'summary:cascade': readJsonStorage<Record<number, { x: number; y: number }>>('fttx:unifilar-pos:summary:cascade', {}),
   }));
+  const [layoutMode, setLayoutModeState] = useState<LayoutMode>(() => {
+    try {
+      return localStorage.getItem('fttx:unifilar-layout') === 'cascade' ? 'cascade' : 'schematic';
+    } catch {
+      return 'schematic';
+    }
+  });
+  const posKey = layoutMode === 'cascade' ? `${viewMode}:cascade` : viewMode;
   const [elemScaleMap, setElemScaleMap] = useState<Record<ViewMode, number>>(() => {
     const saved = readJsonStorage<{ elemScale?: Partial<Record<ViewMode, number>> }>('fttx:unifilar-scale', {});
     const clampS = (v: unknown) => (typeof v === 'number' && !Number.isNaN(v) ? Math.min(2, Math.max(0.4, v)) : 1);
@@ -679,7 +723,7 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
   });
   type ActiveDrag =
     | { kind: 'node' | 'sheet'; id: number; dx: number; dy: number; startX: number; startY: number; moved: boolean }
-    | { kind: 'resize'; id: number; baseW: number; baseH: number; origScale: number; startX: number; startY: number; moved: boolean };
+    | { kind: 'resize'; id: number; baseW: number; baseH: number; origScale: number; layoutBase: number; startX: number; startY: number; moved: boolean };
   const [dragItem, setDragItem] = useState<ActiveDrag | null>(null);
 
   const svgRef = useRef<SVGSVGElement>(null);
@@ -706,9 +750,9 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
     } catch {}
   }, []);
 
-  const persistNodePos = useCallback((mode: ViewMode, map: Record<number, { x: number; y: number }>) => {
+  const persistNodePos = useCallback((key: string, map: Record<number, { x: number; y: number }>) => {
     try {
-      localStorage.setItem(`fttx:unifilar-pos:${mode}`, JSON.stringify(map));
+      localStorage.setItem(`fttx:unifilar-pos:${key}`, JSON.stringify(map));
     } catch {}
   }, []);
 
@@ -743,6 +787,23 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const inEditable = !!target && (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+      if (inEditable || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        setZoom(z => Math.min(2.0, Number((z + 0.15).toFixed(2))));
+      } else if (e.key === '-') {
+        e.preventDefault();
+        setZoom(z => Math.max(0.25, Number((z - 0.15).toFixed(2))));
+      } else if (e.key === '0') {
+        e.preventDefault();
+        const w = scrollRef.current?.clientWidth || 1100;
+        const vb = svgRef.current?.getAttribute('viewBox')?.split(' ');
+        const svgW = vb ? Number(vb[2]) : 0;
+        if (svgW > 0) setZoom(Math.max(0.25, Math.min(1, Number(((w - 16) / svgW).toFixed(2)))));
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -774,14 +835,35 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
   const summaryGraph = useMemo(() => {
     if (!data || viewMode !== 'summary') return null;
     const baseScale = elemScaleMap.summary;
-    const { posMap } = layoutNodes(
-      data.nodes,
-      SUM_NODE_W * baseScale,
-      Math.max(96, Math.round(SUM_COL_GAP * baseScale)),
-      Math.max(18, Math.round(SUM_ROW_GAP * baseScale)),
-      n => estimateSummaryHeight(n) * baseScale,
-    );
-    const overrides = nodePosMap.summary;
+    const cascade = layoutMode === 'cascade';
+    // En cascada cada caja se reduce automáticamente si no cabe en el área útil de la hoja
+    const layoutScaleOf = (n: UnifilarNode) => {
+      if (!cascade) return baseScale;
+      const fit = Math.min(
+        1,
+        (sheetPxW - 2 * CASCADE_MARGIN) / (SUM_NODE_W * baseScale),
+        (sheetPxH - 2 * CASCADE_MARGIN) / (estimateSummaryHeight(n) * baseScale),
+      );
+      return baseScale * fit;
+    };
+    const { posMap } = cascade
+      ? layoutCascade(
+          data.nodes,
+          data.edges,
+          n => {
+            const s = layoutScaleOf(n);
+            return { w: SUM_NODE_W * s, h: estimateSummaryHeight(n) * s };
+          },
+          { sheetW: sheetPxW, sheetH: sheetPxH, colGap: SUM_CASCADE_COL_GAP, rowGap: SUM_CASCADE_ROW_GAP },
+        )
+      : layoutNodes(
+          data.nodes,
+          SUM_NODE_W * baseScale,
+          Math.max(96, Math.round(SUM_COL_GAP * baseScale)),
+          Math.max(18, Math.round(SUM_ROW_GAP * baseScale)),
+          n => estimateSummaryHeight(n) * baseScale,
+        );
+    const overrides = nodePosMap[posKey] ?? {};
     const nodeMults = nodeScaleMap.summary;
     const scaledPosMap = new Map<
       number,
@@ -790,7 +872,7 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
     for (const [id, p] of posMap) {
       const ov = overrides[id];
       const baseH = estimateSummaryHeight(p.node);
-      const scale = Math.min(2.5, Math.max(0.35, Number((baseScale * (nodeMults[id] ?? 1)).toFixed(3))));
+      const scale = Math.min(MAX_NODE_SCALE, Math.max(MIN_NODE_SCALE, Number((layoutScaleOf(p.node) * (nodeMults[id] ?? 1)).toFixed(3))));
       scaledPosMap.set(id, {
         node: p.node,
         x: ov ? ov.x : p.x,
@@ -839,7 +921,22 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
       let labelX: number;
       let labelY: number;
 
-      if (from.x < to.x) {
+      const vertDown = cascade && to.y >= from.y + from.h - 1;
+      const vertUp = cascade && !vertDown && from.y >= to.y + to.h - 1;
+      if (vertDown || vertUp) {
+        const up = vertDown ? from : to;
+        const dn = vertDown ? to : from;
+        const offUp = vertDown ? ((fi + 1) / (ft + 1) - 0.5) : ((ti + 1) / (tt + 1) - 0.5);
+        const offDn = vertDown ? ((ti + 1) / (tt + 1) - 0.5) : ((fi + 1) / (ft + 1) - 0.5);
+        const x1 = up.x + up.w / 2 + offUp * Math.min(140, up.w * 0.6);
+        const y1 = up.y + up.h;
+        const x2 = dn.x + dn.w / 2 + offDn * Math.min(140, dn.w * 0.6);
+        const y2 = dn.y;
+        const cy = Math.max(28, (y2 - y1) * 0.5);
+        d = `M${x1},${y1} C${x1},${y1 + cy} ${x2},${y2 - cy} ${x2},${y2}`;
+        labelX = (x1 + x2) / 2;
+        labelY = (y1 + y2) / 2;
+      } else if (from.x < to.x) {
         const x1 = from.x + from.w;
         const y1 = from.y + from.h / 2 + yOffsetFrom;
         const x2 = to.x;
@@ -886,7 +983,7 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
     }).filter((x): x is NonNullable<typeof x> => !!x);
 
     return { nodes: positionedNodes, edges: positionedEdges, width, height };
-  }, [data, viewMode, nodePosMap.summary, elemScaleMap.summary, nodeScaleMap.summary, showSheets, sheets, sheetPxW, sheetPxH]);
+  }, [data, viewMode, layoutMode, posKey, nodePosMap, elemScaleMap.summary, nodeScaleMap.summary, showSheets, sheets, sheetPxW, sheetPxH]);
 
   // Vista Detallada (todos los splitters, hilos TIA-598, fusiones y continuidad)
   const detailedGraph = useMemo(() => {
@@ -897,15 +994,37 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
       planMap.set(n.id, buildNodeInternalPlan(n, nodeById, data.edges, freeMode));
     }
     const baseScale = elemScaleMap.detailed;
-    const { posMap } = layoutNodes(
-      data.nodes,
-      DET_NODE_W * baseScale,
-      Math.max(110, Math.round(DET_COL_GAP * baseScale)),
-      Math.max(20, Math.round(DET_ROW_GAP * baseScale)),
-      n => planMap.get(n.id)!.totalH * baseScale,
-    );
+    const cascade = layoutMode === 'cascade';
+    // Espacio a la izquierda/derecha para los buses de hilos entre filas
+    const routeRoom = cascade ? 40 : 0;
+    const layoutScaleOf = (n: UnifilarNode) => {
+      if (!cascade) return baseScale;
+      const fit = Math.min(
+        1,
+        (sheetPxW - 2 * CASCADE_MARGIN - routeRoom) / (DET_NODE_W * baseScale),
+        (sheetPxH - 2 * CASCADE_MARGIN) / (planMap.get(n.id)!.totalH * baseScale),
+      );
+      return baseScale * fit;
+    };
+    const { posMap } = cascade
+      ? layoutCascade(
+          data.nodes,
+          data.edges,
+          n => {
+            const s = layoutScaleOf(n);
+            return { w: DET_NODE_W * s, h: planMap.get(n.id)!.totalH * s };
+          },
+          { sheetW: sheetPxW, sheetH: sheetPxH, colGap: DET_CASCADE_COL_GAP, rowGap: DET_CASCADE_ROW_GAP },
+        )
+      : layoutNodes(
+          data.nodes,
+          DET_NODE_W * baseScale,
+          Math.max(110, Math.round(DET_COL_GAP * baseScale)),
+          Math.max(20, Math.round(DET_ROW_GAP * baseScale)),
+          n => planMap.get(n.id)!.totalH * baseScale,
+        );
 
-    const overrides = nodePosMap.detailed;
+    const overrides = nodePosMap[posKey] ?? {};
     const nodeMults = nodeScaleMap.detailed;
     const scaledPosMap = new Map<
       number,
@@ -924,7 +1043,7 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
     for (const [id, p] of posMap) {
       const ov = overrides[id];
       const plan = planMap.get(id)!;
-      const scale = Math.min(2.5, Math.max(0.35, Number((baseScale * (nodeMults[id] ?? 1)).toFixed(3))));
+      const scale = Math.min(MAX_NODE_SCALE, Math.max(MIN_NODE_SCALE, Number((layoutScaleOf(p.node) * (nodeMults[id] ?? 1)).toFixed(3))));
       scaledPosMap.set(id, {
         node: p.node,
         x: ov ? ov.x : p.x,
@@ -949,6 +1068,19 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
     const contentBottom = Math.max(maxNodeY, maxSheetY);
     const height = Math.max(420, contentBottom + 16 + legendHeight);
 
+    // Índice de cada cable entrante por caja hija (para apilar buses/etiquetas en cascada)
+    const cascadeInIdx = new Map<number, number>();
+    if (cascade) {
+      const count = new Map<number, number>();
+      for (const e of data.edges) {
+        const sideA = planMap.get(e.fromElementId)?.extCablePts.get(e.id)?.side;
+        const childId = sideA === 'out' ? e.toElementId : e.fromElementId;
+        const c = count.get(childId) || 0;
+        count.set(childId, c + 1);
+        cascadeInIdx.set(e.id, c);
+      }
+    }
+
     return {
       nodes: positionedNodes,
       posMap: scaledPosMap,
@@ -956,8 +1088,10 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
       width,
       height,
       legendY: height - legendHeight + 4,
+      cascade,
+      cascadeInIdx,
     };
-  }, [data, viewMode, freeMode, nodePosMap.detailed, elemScaleMap.detailed, nodeScaleMap.detailed, showSheets, sheets, sheetPxW, sheetPxH]);
+  }, [data, viewMode, freeMode, layoutMode, posKey, nodePosMap, elemScaleMap.detailed, nodeScaleMap.detailed, showSheets, sheets, sheetPxW, sheetPxH]);
 
   const resizeSheets = useCallback((rawW: number, rawH: number) => {
     const nw = Math.min(200, Math.max(5, Number((Number(rawW) || 27.94).toFixed(2))));
@@ -1010,22 +1144,62 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
     });
   };
 
-  const autoCoverSheets = () => {
-    const activeNodes = viewMode === 'detailed' ? detailedGraph?.nodes : summaryGraph?.nodes;
-    if (!activeNodes?.length) return;
-    const maxX = activeNodes.reduce((m, p) => Math.max(m, p.x + p.w), 400);
-    const maxY = activeNodes.reduce((m, p) => Math.max(m, p.y + p.h), 300);
-    const cols = Math.max(1, Math.ceil((maxX + 12) / sheetPxW));
-    const rows = Math.max(1, Math.ceil((maxY + 12) / sheetPxH));
+  const buildSheetGrid = (cols: number, rows: number) => {
     const list: PrintSheet[] = [];
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
-        list.push({ id: nextSheetIdRef.current++, x: 16 + c * sheetPxW, y: 16 + r * sheetPxH });
+        list.push({ id: nextSheetIdRef.current++, x: SHEET_ORIGIN + c * sheetPxW, y: SHEET_ORIGIN + r * sheetPxH });
       }
     }
+    return list;
+  };
+
+  const autoCoverSheets = () => {
+    const activeNodes = viewMode === 'detailed' ? detailedGraph?.nodes : summaryGraph?.nodes;
+    if (!activeNodes?.length) return;
+    const { cols, rows } = sheetGridFor(activeNodes, sheetPxW, sheetPxH);
+    const list = buildSheetGrid(cols, rows);
     setShowSheets(true);
     setSheets(list);
     persistSheets(sheetWidthCm, sheetHeightCm, list);
+  };
+
+  // En cascada las hojas se paginan solas hacia abajo según lo que ocupe el diagrama
+  const cascadeGridKey = useMemo(() => {
+    if (layoutMode !== 'cascade') return null;
+    const activeNodes = viewMode === 'detailed' ? detailedGraph?.nodes : summaryGraph?.nodes;
+    if (!activeNodes?.length) return null;
+    const { cols, rows } = sheetGridFor(activeNodes, sheetPxW, sheetPxH);
+    return `${viewMode}:${cols}x${rows}@${sheetPxW}x${sheetPxH}`;
+  }, [layoutMode, viewMode, detailedGraph, summaryGraph, sheetPxW, sheetPxH]);
+
+  useEffect(() => {
+    if (!cascadeGridKey) return;
+    const m = /:(\d+)x(\d+)@/.exec(cascadeGridKey);
+    if (!m) return;
+    const cols = Number(m[1]);
+    const rows = Number(m[2]);
+    const cur = sheetsRef.current;
+    const matches =
+      cur.length === cols * rows &&
+      cur.every(s => {
+        const c = (s.x - SHEET_ORIGIN) / sheetPxW;
+        const r = (s.y - SHEET_ORIGIN) / sheetPxH;
+        return Number.isInteger(c) && Number.isInteger(r) && c < cols && r < rows;
+      });
+    if (matches) return;
+    const list = buildSheetGrid(cols, rows);
+    setShowSheets(true);
+    setSheets(list);
+    persistSheets(sheetWidthCm, sheetHeightCm, list);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cascadeGridKey]);
+
+  const setLayoutMode = (mode: LayoutMode) => {
+    setLayoutModeState(mode);
+    try {
+      localStorage.setItem('fttx:unifilar-layout', mode);
+    } catch {}
   };
 
   const removeSheet = (targetId?: number) => {
@@ -1062,8 +1236,8 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
 
   const resetNodePositions = () => {
     setNodePosMap(prev => {
-      const next = { ...prev, [viewMode]: {} };
-      persistNodePos(viewMode, {});
+      const next = { ...prev, [posKey]: {} };
+      persistNodePos(posKey, {});
       return next;
     });
     resetAllScales();
@@ -1091,7 +1265,9 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
     if (ev.button !== 0) return;
     ev.stopPropagation();
     const p = toSvgClient(ev.clientX, ev.clientY);
-    const next: ActiveDrag = { kind: 'resize', id, baseW, baseH, origScale, startX: p.x, startY: p.y, moved: false };
+    const mult = nodeScaleRef.current[viewMode]?.[id] ?? 1;
+    const layoutBase = origScale / (mult || 1);
+    const next: ActiveDrag = { kind: 'resize', id, baseW, baseH, origScale, layoutBase, startX: p.x, startY: p.y, moved: false };
     dragItemRef.current = next;
     setDragItem(next);
   };
@@ -1105,7 +1281,7 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
       suppressClickRef.current = Date.now() + 150;
       if (cur.kind === 'node') {
         setNodePosMap(curMap => {
-          persistNodePos(viewMode, curMap[viewMode]);
+          persistNodePos(posKey, curMap[posKey] ?? {});
           return curMap;
         });
       } else if (cur.kind === 'sheet') {
@@ -1120,7 +1296,7 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
         });
       }
     }
-  }, [viewMode, sheetWidthCm, sheetHeightCm, persistNodePos, persistSheets, persistScale]);
+  }, [posKey, sheetWidthCm, sheetHeightCm, persistNodePos, persistSheets, persistScale]);
 
   const isDragging = !!dragItem;
   useEffect(() => {
@@ -1139,8 +1315,8 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
         const dy = p.y - cur.startY;
         const denom = cur.baseW * cur.baseW + cur.baseH * cur.baseH;
         const rawScale = cur.origScale + (dx * cur.baseW + dy * cur.baseH) / denom;
-        const eff = Math.min(2.5, Math.max(0.35, rawScale));
-        const base = elemScaleRef.current[viewMode] || 1;
+        const eff = Math.min(MAX_NODE_SCALE, Math.max(MIN_NODE_SCALE, rawScale));
+        const base = cur.layoutBase || 1;
         const rel = Number((eff / base).toFixed(3));
         setNodeScaleMap(prev => ({
           ...prev,
@@ -1153,7 +1329,7 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
       if (cur.kind === 'node') {
         setNodePosMap(prev => ({
           ...prev,
-          [viewMode]: { ...prev[viewMode], [cur.id]: { x: nx, y: ny } },
+          [posKey]: { ...(prev[posKey] ?? {}), [cur.id]: { x: nx, y: ny } },
         }));
       } else {
         const others = sheetsRef.current.filter(s => s.id !== cur.id);
@@ -1171,7 +1347,7 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
       window.removeEventListener('mousemove', onWinMove);
       window.removeEventListener('mouseup', onWinUp);
     };
-  }, [isDragging, viewMode, sheetPxW, sheetPxH, toSvgClient, endDrag]);
+  }, [isDragging, viewMode, posKey, sheetPxW, sheetPxH, toSvgClient, endDrag]);
 
   const preparePrintPages = useCallback(() => {
     let styleEl = document.getElementById('unifilar-dynamic-page-style') as HTMLStyleElement | null;
@@ -1257,10 +1433,82 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
   const activeSvgHeight = viewMode === 'detailed' ? detailedGraph?.height : summaryGraph?.height;
   const presetValue = detectPreset(sheetWidthCm, sheetHeightCm);
   const curElemScale = elemScaleMap[viewMode];
+  const anyTopBarVisible = uiPrefs.showKpis || uiPrefs.showSheetBar || uiPrefs.showHint;
+  const collapsedCount = (!uiPrefs.showKpis ? 1 : 0) + (!uiPrefs.showSheetBar ? 1 : 0) + (!uiPrefs.showHint ? 1 : 0);
+
+  // Zoom con Ctrl+Rueda manteniendo el foco cerca del cursor
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !activeSvgWidth) return;
+    const onWheel = (ev: WheelEvent) => {
+      if (!ev.ctrlKey && !ev.metaKey) return;
+      ev.preventDefault();
+      const delta = ev.deltaY < 0 ? 0.1 : -0.1;
+      const rect = el.getBoundingClientRect();
+      const relX = ev.clientX - rect.left;
+      const relY = ev.clientY - rect.top;
+      setZoom(prev => {
+        const next = Math.min(2.0, Math.max(0.25, Number((prev + delta).toFixed(2))));
+        if (next !== prev) {
+          const factor = next / prev;
+          requestAnimationFrame(() => {
+            el.scrollLeft = Math.max(0, (el.scrollLeft + relX) * factor - relX);
+            el.scrollTop = Math.max(0, (el.scrollTop + relY) * factor - relY);
+          });
+        }
+        return next;
+      });
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [activeSvgWidth]);
+
+  // Paneo arrastrando el fondo vacío del SVG (o con botón central)
+  useEffect(() => {
+    if (!isPanning) return;
+    const onWinMove = (ev: MouseEvent) => {
+      const p = panRef.current;
+      const el = scrollRef.current;
+      if (!p || !el) return;
+      const dx = ev.clientX - p.startX;
+      const dy = ev.clientY - p.startY;
+      if (!p.moved && Math.hypot(dx, dy) > 3) p.moved = true;
+      el.scrollLeft = p.scrollLeft - dx;
+      el.scrollTop = p.scrollTop - dy;
+    };
+    const onWinUp = () => {
+      panRef.current = null;
+      setIsPanning(false);
+    };
+    window.addEventListener('mousemove', onWinMove);
+    window.addEventListener('mouseup', onWinUp);
+    return () => {
+      window.removeEventListener('mousemove', onWinMove);
+      window.removeEventListener('mouseup', onWinUp);
+    };
+  }, [isPanning]);
+
+  const startPan = (ev: React.MouseEvent<HTMLDivElement>) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (ev.button === 1) {
+      ev.preventDefault();
+      panRef.current = { startX: ev.clientX, startY: ev.clientY, scrollLeft: el.scrollLeft, scrollTop: el.scrollTop, moved: false };
+      setIsPanning(true);
+      return;
+    }
+    if (ev.button !== 0) return;
+    const target = ev.target as Element | null;
+    if (target?.closest('[data-unifilar-node], [data-print-sheet-tab], [data-unifilar-resize], [data-unifilar-scale-badge], button, a, input, select')) {
+      return;
+    }
+    panRef.current = { startX: ev.clientX, startY: ev.clientY, scrollLeft: el.scrollLeft, scrollTop: el.scrollTop, moved: false };
+    setIsPanning(true);
+  };
 
   return (
-    <div className="modal-backdrop unifilar-backdrop" onClick={onClose}>
-      <div ref={modalRef} className="modal unifilar-modal" onClick={e => e.stopPropagation()}>
+    <div className={`modal-backdrop unifilar-backdrop ${uiPrefs.fullscreen ? 'is-fullscreen' : ''}`} onClick={onClose}>
+      <div ref={modalRef} className={`modal unifilar-modal ${uiPrefs.fullscreen ? 'is-fullscreen' : ''}`} onClick={e => e.stopPropagation()}>
         <header className="unifilar-no-print">
           <div className="row" style={{ marginTop: 0, alignItems: 'center', gap: 10 }}>
             <IconUnifilar />
@@ -1288,6 +1536,27 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
                 onClick={() => setViewMode('summary')}
               >
                 Resumen (Cajas)
+              </button>
+            </div>
+
+            <div className="unifilar-seg" role="group" aria-label="Distribución del diagrama">
+              <button
+                id="uni-layout-schematic"
+                type="button"
+                title="Esquema: columnas de izquierda a derecha"
+                className={layoutMode === 'schematic' ? 'active' : ''}
+                onClick={() => setLayoutMode('schematic')}
+              >
+                ⇢ Esquema
+              </button>
+              <button
+                id="uni-layout-cascade"
+                type="button"
+                title="Cascada: árbol de arriba hacia abajo ajustado al ancho de la hoja, paginado automáticamente"
+                className={layoutMode === 'cascade' ? 'active' : ''}
+                onClick={() => setLayoutMode('cascade')}
+              >
+                ⇣ Cascada
               </button>
             </div>
 
@@ -1325,13 +1594,13 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
             )}
 
             <div className="unifilar-zoom-grp">
-              <button type="button" id="uni-zoom-out" title="Alejar unifilar" onClick={() => setZoom(z => Math.max(0.25, Number((z - 0.15).toFixed(2))))}>−</button>
+              <button type="button" id="uni-zoom-out" title="Alejar unifilar (-)" onClick={() => setZoom(z => Math.max(0.25, Number((z - 0.15).toFixed(2))))}>−</button>
               <button type="button" id="uni-zoom-fit" title="Restablecer zoom (100%)" onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
-              <button type="button" id="uni-zoom-in" title="Acercar unifilar" onClick={() => setZoom(z => Math.min(2.0, Number((z + 0.15).toFixed(2))))}>+</button>
+              <button type="button" id="uni-zoom-in" title="Acercar unifilar (+)" onClick={() => setZoom(z => Math.min(2.0, Number((z + 0.15).toFixed(2))))}>+</button>
               <button
                 type="button"
                 id="uni-zoom-autofit"
-                title="Ajustar diagrama completo al ancho disponible"
+                title="Ajustar diagrama completo al ancho disponible (0)"
                 onClick={() => {
                   const w = scrollRef.current?.clientWidth || 1100;
                   if (activeSvgWidth) setZoom(Math.max(0.25, Math.min(1, Number(((w - 16) / activeSvgWidth).toFixed(2)))));
@@ -1352,6 +1621,17 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
                 📋 Guía
               </button>
             )}
+
+            <button
+              type="button"
+              id="uni-fullscreen"
+              className={`modal-head-btn ${uiPrefs.fullscreen ? 'active' : ''}`}
+              title={uiPrefs.fullscreen ? 'Restaurar tamaño de ventana' : 'Pantalla completa'}
+              aria-label={uiPrefs.fullscreen ? 'Restaurar tamaño de ventana' : 'Pantalla completa'}
+              onClick={() => updateUi({ fullscreen: !uiPrefs.fullscreen })}
+            >
+              {uiPrefs.fullscreen ? <IconRestore /> : <IconMaximize />}
+            </button>
 
             <button type="button" title="Actualizar diagrama unifilar" onClick={() => void load()}>
               <IconRefresh />
@@ -1383,8 +1663,62 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
           </div>
         )}
 
+        {/* Banda fija tipo acordeón para minimizar/expandir paneles sin mover la posición del botón */}
+        <div className={`uni-drawer-strip unifilar-no-print ${!anyTopBarVisible ? 'is-all-collapsed' : ''}`}>
+          <button
+            type="button"
+            id="uni-toggle-bars"
+            className={`uni-drawer-main-btn ${!anyTopBarVisible ? 'is-collapsed' : ''}`}
+            title={anyTopBarVisible ? 'Minimizar paneles superiores para ver más diagrama' : 'Expandir todos los paneles superiores'}
+            onClick={() => updateUi({
+              showKpis: !anyTopBarVisible,
+              showSheetBar: !anyTopBarVisible,
+              showHint: !anyTopBarVisible,
+            })}
+          >
+            {anyTopBarVisible ? '▴ Minimizar paneles' : '▾ Expandir paneles'}
+          </button>
+          {anyTopBarVisible && collapsedCount > 0 && (
+            <button
+              type="button"
+              id="uni-restore-all-bars"
+              className="uni-drawer-expand-btn"
+              title="Expandir todos los paneles ocultos"
+              onClick={() => updateUi({ showKpis: true, showSheetBar: true, showHint: true })}
+            >
+              ▾ Expandir todo ({collapsedCount} {collapsedCount === 1 ? 'oculto' : 'ocultos'})
+            </button>
+          )}
+          {anyTopBarVisible && !uiPrefs.showHint && (
+            <button
+              type="button"
+              id="uni-restore-hint"
+              className="uni-drawer-pill"
+              title="Mostrar barra de ayuda"
+              onClick={() => updateUi({ showHint: true })}
+            >
+              ▾ Mostrar ayuda
+            </button>
+          )}
+          {!anyTopBarVisible && (
+            <>
+              <span id="uni-drawer-summary" className="uni-drawer-summary">
+                {data
+                  ? `${data.summary.elements} elem · ${data.summary.cables} cab · ${data.summary.failPaths > 0 ? `${data.summary.failPaths} alerta(s)` : `${data.summary.okPaths} OK`} · `
+                  : ''}
+                📄 {sheets.length} {sheets.length === 1 ? 'hoja' : 'hojas'} ({sheetWidthCm}×{sheetHeightCm} cm) · {Math.round(curElemScale * 100)}%
+              </span>
+              <div className="uni-drawer-quick">
+                <button type="button" id="uni-restore-kpis" className="uni-drawer-pill" onClick={() => updateUi({ showKpis: true })}>+ Indicadores</button>
+                <button type="button" id="uni-restore-sheets" className="uni-drawer-pill" onClick={() => updateUi({ showSheetBar: true })}>+ Hojas</button>
+                <button type="button" id="uni-restore-hint" className="uni-drawer-pill" onClick={() => updateUi({ showHint: true })}>+ Ayuda</button>
+              </div>
+            </>
+          )}
+        </div>
+
         {data && (
-          <div className="unifilar-kpis">
+          <div className={`unifilar-kpis ${!uiPrefs.showKpis ? 'uni-bar-collapsed' : ''}`}>
             <div className="uni-kpi"><span>Elementos</span><b>{data.summary.elements}</b></div>
             <div className="uni-kpi"><span>Cables</span><b>{data.summary.cables}</b></div>
             <div className="uni-kpi"><span>Longitud total</span><b>{formatLen(data.summary.totalLengthM)}</b></div>
@@ -1402,11 +1736,36 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
                     : `${data.summary.okPaths} enlaces OK`}
               </b>
             </div>
+            <button
+              type="button"
+              id="uni-min-kpis"
+              className="uni-min-btn unifilar-no-print"
+              title="Ocultar barra de indicadores"
+              onClick={() => updateUi({ showKpis: false })}
+            >
+              ▴ Ocultar
+            </button>
+          </div>
+        )}
+
+        {data && anyTopBarVisible && !uiPrefs.showKpis && (
+          <div id="uni-kpis-mini" className="uni-mini-row unifilar-no-print" onClick={() => updateUi({ showKpis: true })}>
+            <span className="uni-mini-row-label">
+              Indicadores · {data.summary.elements} elem · {data.summary.cables} cab · {data.summary.usedFibers}/{data.summary.totalFibers} hilos · {data.summary.failPaths > 0 ? `${data.summary.failPaths} alerta(s)` : `${data.summary.okPaths} enlaces OK`}
+            </span>
+            <button
+              type="button"
+              id="uni-restore-kpis"
+              className="uni-expand-btn"
+              onClick={e => { e.stopPropagation(); updateUi({ showKpis: true }); }}
+            >
+              ▾ Expandir
+            </button>
           </div>
         )}
 
         {/* Controles de hojas de impresión punteadas (en cm, Carta por defecto) */}
-        <div className="unifilar-sheet-bar unifilar-no-print">
+        <div className={`unifilar-sheet-bar unifilar-no-print ${!uiPrefs.showSheetBar ? 'uni-bar-collapsed' : ''}`}>
           <button
             type="button"
             id="uni-toggle-sheets"
@@ -1536,13 +1895,51 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
           >
             ↺ Auto-acomodar
           </button>
+
+          <button
+            type="button"
+            id="uni-min-sheets"
+            className="uni-min-btn"
+            title="Ocultar barra de hojas y tamaño"
+            onClick={() => updateUi({ showSheetBar: false })}
+          >
+            ▴ Ocultar
+          </button>
         </div>
 
-        <p className="hint unifilar-no-print">
-          {viewMode === 'detailed'
-            ? 'Arrastra cualquier caja o la pestaña de una hoja punteada, ajusta el tamaño desde la esquina inferior derecha (⤡) o "Tamaño cajas" · Haz clic en "Editar ↗" para abrir empalmes.'
-            : 'Vista resumen por cajas · Arrastra cajas u hojas punteadas, redimensiona desde su esquina (⤡) o "Tamaño cajas", o cambia a "Detallado (Hilos)".'}
-        </p>
+        {anyTopBarVisible && !uiPrefs.showSheetBar && (
+          <div id="uni-sheets-mini" className="uni-mini-row uni-mini-row-blue unifilar-no-print" onClick={() => updateUi({ showSheetBar: true })}>
+            <span id="uni-sheets-mini-text" className="uni-mini-row-label">
+              📄 Hojas ({sheets.length}) · {sheetWidthCm}×{sheetHeightCm} cm · Cajas {Math.round(curElemScale * 100)}%
+            </span>
+            <button
+              type="button"
+              id="uni-restore-sheets"
+              className="uni-expand-btn"
+              onClick={e => { e.stopPropagation(); updateUi({ showSheetBar: true }); }}
+            >
+              ▾ Expandir
+            </button>
+          </div>
+        )}
+
+        <div className={`hint unifilar-hint-bar unifilar-no-print ${!uiPrefs.showHint ? 'uni-bar-collapsed' : ''}`}>
+          <span>
+            {viewMode === 'detailed'
+              ? 'Arrastra cajas o pestañas de hoja, redimensiona (⤡), arrastra el fondo para mover el lienzo o usa Ctrl+Rueda para zoom · "Editar ↗" abre empalmes.'
+              : 'Vista resumen por cajas · Arrastra cajas u hojas punteadas, redimensiona (⤡), arrastra el fondo o usa Ctrl+Rueda para zoom.'}
+            {layoutMode === 'cascade' && ' · Cascada: las cajas se ajustan al ancho de la hoja elegida y las hojas se agregan solas hacia abajo.'}
+          </span>
+          <button
+            type="button"
+            id="uni-min-hint"
+            className="uni-min-btn"
+            title="Ocultar barra de ayuda"
+            onClick={() => updateUi({ showHint: false })}
+          >
+            ✕ Ocultar
+          </button>
+        </div>
 
         <div className="diagram-wrap unifilar-canvas-wrap">
           {loading && !data && <p className="muted" style={{ padding: 16 }}>Generando diagrama unifilar…</p>}
@@ -1554,7 +1951,11 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
           )}
 
           {data && data.nodes.length > 0 && activeSvgWidth && activeSvgHeight && (
-            <div className="unifilar-svg-scroll" ref={scrollRef}>
+            <div
+              className={`unifilar-svg-scroll ${isPanning ? 'is-panning' : 'can-pan'}`}
+              ref={scrollRef}
+              onMouseDown={startPan}
+            >
               <svg
                 id="uni-svg"
                 ref={svgRef}
@@ -1628,9 +2029,26 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
                       const pw = Math.max(150, subLbl.length * 6.2 + 16);
 
                       const commonFibers = edge.fibers.filter(f => epA.fibers.has(f.id) && epB.fibers.has(f.id));
+
+                      // Cascada: padre = extremo con salida ('out'), hijo = extremo con entrada ('in')
+                      const parentIsFrom = epA.side === 'out';
+                      const P = parentIsFrom ? fromPos : toPos;
+                      const C = parentIsFrom ? toPos : fromPos;
+                      const useCascade = detailedGraph.cascade && epA.side !== epB.side && C.y >= P.y + P.h * 0.5;
+                      const inIdx = detailedGraph.cascadeInIdx.get(edge.id) ?? 0;
+                      const gapAvail = Math.max(24, C.y - (P.y + P.h));
+                      const step = Math.max(0.8, Math.min(3.2, (Math.min(gapAvail, 110) - 44 - inIdx * 24) / Math.max(1, commonFibers.length)));
+                      const cascadeD = (xp: number, yp: number, xc: number, yc: number, k: number) => {
+                        const stubR = P.x + P.w + 10 + k * step;
+                        const stubL = C.x - 10 - k * step;
+                        const busY = Math.max(P.y + P.h + 6, C.y - 34 - inIdx * 24 - k * step);
+                        return `M${xp},${yp} H${stubR} V${busY} H${stubL} V${yc} H${xc}`;
+                      };
+                      const lblX = useCascade ? C.x + (pw * labelScale) / 2 + 4 : labelX;
+                      const lblY = useCascade ? C.y - 14 - inIdx * 24 : labelY;
                       return (
                         <g key={`det-e-${edge.id}`}>
-                          {commonFibers.length > 0 ? commonFibers.map(f => {
+                          {commonFibers.length > 0 ? commonFibers.map((f, k) => {
                             const pa = epA.fibers.get(f.id)!;
                             const pb = epB.fibers.get(f.id)!;
                             const x1 = fromPos.x + pa.x * fromPos.scale;
@@ -1638,7 +2056,9 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
                             const x2 = toPos.x + pb.x * toPos.scale;
                             const y2 = toPos.y + pb.y * toPos.scale;
                             const dx = Math.max(42, Math.abs(x2 - x1) * 0.48);
-                            const d = epA.side === epB.side
+                            const d = useCascade
+                              ? (parentIsFrom ? cascadeD(x1, y1, x2, y2, k) : cascadeD(x2, y2, x1, y1, k))
+                              : epA.side === epB.side
                               ? `M${x1},${y1} C${x1 + (epA.side === 'out' ? 60 : -60)},${y1} ${x2 + (epB.side === 'out' ? 60 : -60)},${y2} ${x2},${y2}`
                               : `M${x1},${y1} C${x1 + (x2 >= x1 ? dx : -dx)},${y1} ${x2 - (x2 >= x1 ? dx : -dx)},${y2} ${x2},${y2}`;
                             const fLit = !litFibers || litFibers.has(f.id);
@@ -1660,7 +2080,9 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
                             );
                           }) : (
                             <path
-                              d={`M${axBase},${ayMid} C${(axBase + bxBase) / 2},${ayMid} ${(axBase + bxBase) / 2},${byMid} ${bxBase},${byMid}`}
+                              d={useCascade
+                                ? (parentIsFrom ? cascadeD(axBase, ayMid, bxBase, byMid, 0) : cascadeD(bxBase, byMid, axBase, ayMid, 0))
+                                : `M${axBase},${ayMid} C${(axBase + bxBase) / 2},${ayMid} ${(axBase + bxBase) / 2},${byMid} ${bxBase},${byMid}`}
                               stroke={edgeColor(edge)}
                               strokeWidth={2 * swF}
                               strokeDasharray="6 4"
@@ -1670,7 +2092,7 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
                           )}
 
                           {/* Etiqueta del haz de cable */}
-                          <g transform={`translate(${labelX}, ${labelY}) scale(${labelScale})`} opacity={cableLit ? 1 : 0.35}>
+                          <g transform={`translate(${lblX}, ${lblY}) scale(${labelScale})`} opacity={cableLit ? 1 : 0.35}>
                             <rect x={-pw / 2} y={-11} width={pw} height={22} rx={5} fill="#ffffff" stroke="#94a3b8" strokeWidth={1} />
                             <text x={0} y={3.5} textAnchor="middle" fontSize={10.5} fontWeight={700} fill="#0f172a">
                               {subLbl}
@@ -2250,71 +2672,121 @@ export default function UnifilarModal({ ponClass, marginDb, onClose, onOpenEleme
           <div id="uni-print-pages" ref={printPagesRef} className="unifilar-print-pages" />
 
           {/* Guía de empalmes y continuidad para imprimir y entregar a técnicos */}
-          {data && data.nodes.length > 0 && showGuide && (
-            <section className="unifilar-splice-guide">
-              <div className="splice-guide-head">
-                <h4>Guía de empalmes, fusiones de continuidad y splitters por caja (para cuadrilla técnica)</h4>
-                <span>{data.summary.fusions} fusiones · {data.summary.continuities} continuidad directa · {data.summary.connectors} conectores</span>
-              </div>
-              <div className="splice-boxes">
-                {data.nodes.map(node => {
-                  const hasConns = node.connections.length > 0;
-                  const boxCables = data.edges.filter(e => e.fromElementId === node.id || e.toElementId === node.id);
-                  if (!hasConns && !node.splitters.length && !node.equipment.length) return null;
-                  return (
-                    <div key={`g-${node.id}`} className="splice-box-card">
-                      <div className="splice-box-title">
-                        <span>
-                          <i className="dot" style={{ background: TYPE_STYLE[node.type]?.color }} />
-                          <b>{node.name}</b> ({TYPE_STYLE[node.type]?.label ?? node.type})
-                        </span>
-                        <span className="splice-box-meta">
-                          {boxCables.map(c => `${c.name} (${c.fiberCount}FO)`).join(' · ')}
-                          {node.rxDbm != null && ` · Señal: ${node.rxDbm} dBm`}
-                        </span>
-                      </div>
-                      {hasConns ? (
-                        <table className="splice-table">
-                          <thead>
-                            <tr>
-                              <th>Acción</th>
-                              <th>Origen</th>
-                              <th>Destino</th>
-                              <th>Método</th>
-                              <th>Señal</th>
-                              <th>Verif.</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {node.connections.map(c => (
-                              <tr key={`row-${c.id}`} className={c.isContinuity ? 'row-continuity' : ''}>
-                                <td><RoleBadge role={c.role} /></td>
-                                <td>
-                                  <span className="tia-chip" style={{ background: c.aColor }} />
-                                  {c.aLabel}
-                                </td>
-                                <td>
-                                  <span className="tia-chip" style={{ background: c.bColor }} />
-                                  {c.bLabel}
-                                </td>
-                                <td>{c.kind === 'fusion' ? 'Fusión' : 'Conector'}</td>
-                                <td className="mono">{c.powerDbm != null ? `${c.powerDbm} dBm` : '—'}</td>
-                                <td className="verif-cell">☐</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      ) : (
-                        <p className="muted" style={{ margin: '6px 0 0', fontSize: 12 }}>
-                          Sin conexiones registradas aún en esta caja.
-                        </p>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-          )}
+          {data && data.nodes.length > 0 && showGuide && (() => {
+            const guideNodes = data.nodes.filter(n => n.connections.length > 0 || n.splitters.length > 0 || n.equipment.length > 0);
+            const allBoxesCollapsed = guideNodes.length > 0 && guideNodes.every(n => !!collapsedGuideBoxes[n.id]);
+            return (
+              <section className="unifilar-splice-guide">
+                <div className={`splice-guide-head ${uiPrefs.guideCollapsed ? 'is-collapsed' : ''}`}>
+                  <div>
+                    <h4>Guía de empalmes, fusiones de continuidad y splitters por caja (para cuadrilla técnica)</h4>
+                    <span>{data.summary.fusions} fusiones · {data.summary.continuities} continuidad directa · {data.summary.connectors} conectores</span>
+                  </div>
+                  <div className="splice-guide-actions unifilar-no-print">
+                    {!uiPrefs.guideCollapsed && guideNodes.length > 0 && (
+                      <button
+                        type="button"
+                        id="uni-toggle-guide-boxes"
+                        className="splice-toggle-btn"
+                        onClick={() => {
+                          const next: Record<number, boolean> = {};
+                          if (!allBoxesCollapsed) guideNodes.forEach(n => { next[n.id] = true; });
+                          setCollapsedGuideBoxes(next);
+                        }}
+                      >
+                        {allBoxesCollapsed ? '▾ Expandir cajas' : '▴ Contraer cajas'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      id="uni-min-guide"
+                      className="splice-toggle-btn"
+                      onClick={() => updateUi({ guideCollapsed: !uiPrefs.guideCollapsed })}
+                    >
+                      {uiPrefs.guideCollapsed ? '▾ Expandir guía' : '▴ Minimizar guía'}
+                    </button>
+                  </div>
+                </div>
+                <div className={`splice-guide-body ${uiPrefs.guideCollapsed ? 'collapsed' : ''}`}>
+                  <div className="splice-boxes">
+                    {guideNodes.map(node => {
+                      const hasConns = node.connections.length > 0;
+                      const boxCables = data.edges.filter(e => e.fromElementId === node.id || e.toElementId === node.id);
+                      const boxCollapsed = !!collapsedGuideBoxes[node.id];
+                      return (
+                        <div key={`g-${node.id}`} className="splice-box-card">
+                          <div
+                            className={`splice-box-title ${boxCollapsed ? 'is-collapsed' : ''}`}
+                            onClick={() => setCollapsedGuideBoxes(prev => ({ ...prev, [node.id]: !prev[node.id] }))}
+                          >
+                            <span>
+                              <i className="dot" style={{ background: TYPE_STYLE[node.type]?.color }} />
+                              <b>{node.name}</b> ({TYPE_STYLE[node.type]?.label ?? node.type})
+                            </span>
+                            <span className="splice-box-meta">
+                              <span>
+                                {boxCables.map(c => `${c.name} (${c.fiberCount}FO)`).join(' · ')}
+                                {node.rxDbm != null && ` · Señal: ${node.rxDbm} dBm`}
+                              </span>
+                              <button
+                                type="button"
+                                className="splice-toggle-btn unifilar-no-print"
+                                title={boxCollapsed ? 'Expandir tabla de caja' : 'Contraer tabla de caja'}
+                                onClick={ev => {
+                                  ev.stopPropagation();
+                                  setCollapsedGuideBoxes(prev => ({ ...prev, [node.id]: !prev[node.id] }));
+                                }}
+                              >
+                                {boxCollapsed ? '▾' : '▴'}
+                              </button>
+                            </span>
+                          </div>
+                          <div className={`splice-box-body ${boxCollapsed ? 'collapsed' : ''}`}>
+                            {hasConns ? (
+                              <table className="splice-table">
+                                <thead>
+                                  <tr>
+                                    <th>Acción</th>
+                                    <th>Origen</th>
+                                    <th>Destino</th>
+                                    <th>Método</th>
+                                    <th>Señal</th>
+                                    <th>Verif.</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {node.connections.map(c => (
+                                    <tr key={`row-${c.id}`} className={c.isContinuity ? 'row-continuity' : ''}>
+                                      <td><RoleBadge role={c.role} /></td>
+                                      <td>
+                                        <span className="tia-chip" style={{ background: c.aColor }} />
+                                        {c.aLabel}
+                                      </td>
+                                      <td>
+                                        <span className="tia-chip" style={{ background: c.bColor }} />
+                                        {c.bLabel}
+                                      </td>
+                                      <td>{c.kind === 'fusion' ? 'Fusión' : 'Conector'}</td>
+                                      <td className="mono">{c.powerDbm != null ? `${c.powerDbm} dBm` : '—'}</td>
+                                      <td className="verif-cell">☐</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            ) : (
+                              <p className="muted" style={{ margin: '6px 0 0', fontSize: 12 }}>
+                                Sin conexiones registradas aún en esta caja.
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </section>
+            );
+          })()}
         </div>
       </div>
     </div>

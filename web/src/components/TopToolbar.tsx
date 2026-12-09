@@ -7,6 +7,7 @@ import {
   IconBudget,
   IconCable,
   IconChevronDown,
+  IconCollapse,
   IconCoverage,
   IconEditCable,
   IconElement,
@@ -50,6 +51,7 @@ interface TopToolbarProps {
   unifilarOpen: boolean;
   onOpenUnifilar: () => void;
   onExport: (format: 'kmz' | 'kml') => void;
+  onMinimize: () => void;
 }
 
 export default function TopToolbar({
@@ -64,6 +66,7 @@ export default function TopToolbar({
   unifilarOpen,
   onOpenUnifilar,
   onExport,
+  onMinimize,
 }: TopToolbarProps) {
   const [openMenu, setOpenMenu] = useState<'export' | 'help' | null>(null);
   const exportRef = useRef<HTMLDivElement>(null);
@@ -342,13 +345,26 @@ export default function TopToolbar({
                   <span>Presupuesto óptico</span><kbd>B</kbd>
                   <span>Diagrama unifilar</span><kbd>U</kbd>
                   <span>Importar CSV</span><kbd>I</kbd>
+                  <span>Minimizar barra superior</span><kbd>M</kbd>
                   <span>Cancelar / Volver</span><kbd>Esc</kbd>
                 </div>
               </div>
             </div>
           )}
         </div>
+
+        <button
+          id="tb-minimize"
+          type="button"
+          className="tb-btn tb-icon-only"
+          title="Minimizar barra superior (M)"
+          aria-label="Minimizar barra superior"
+          onClick={onMinimize}
+        >
+          <IconCollapse />
+        </button>
       </div>
     </header>
   );
 }
+

@@ -33,6 +33,7 @@ import BaseLayers from './components/BaseLayers';
 import TopToolbar, { Mode } from './components/TopToolbar';
 import UnifilarModal from './components/UnifilarModal';
 import {
+  IconBrand,
   IconBudget,
   IconCable,
   IconClose,
@@ -41,7 +42,9 @@ import {
   IconEditCable,
   IconExpand,
   IconFlashlight,
+  IconFocus,
   IconImport,
+  IconUnifilar,
 } from './components/Icons';
 
 const DEFAULT_CENTER: [number, number] = [
@@ -88,6 +91,26 @@ function FitToData({ elements, mapCenter, loaded, configLoaded }: {
   return null;
 }
 
+function FitNow({ elements, mapCenter, fitSeq }: {
+  elements: NetElement[];
+  mapCenter: [number, number] | null;
+  fitSeq: number;
+}) {
+  const map = useMap();
+  useEffect(() => {
+    if (fitSeq === 0) return;
+    if (elements.length) {
+      const lats = elements.map(e => e.lat);
+      const lngs = elements.map(e => e.lng);
+      const b: LatLngBoundsExpression = [[Math.min(...lats), Math.min(...lngs)], [Math.max(...lats), Math.max(...lngs)]];
+      map.fitBounds(b, { padding: [40, 40], maxZoom: 18 });
+    } else if (mapCenter) {
+      map.setView(mapCenter, 15);
+    }
+  }, [fitSeq, elements, mapCenter, map]);
+  return null;
+}
+
 function ClickHandler({ onClick }: { onClick: (lat: number, lng: number) => void }) {
   useMapEvents({ click: e => onClick(e.latlng.lat, e.latlng.lng) });
   return null;
@@ -125,6 +148,13 @@ export default function App() {
   const [networkVersion, setNetworkVersion] = useState(0);
   const [mode, setMode] = useState<Mode>({ kind: 'select' });
   const [dockCollapsed, setDockCollapsed] = useState(false);
+  const [toolbarMinimized, setToolbarMinimized] = useState<boolean>(() => {
+    try { return !!JSON.parse(localStorage.getItem('fttx:main-ui') || '{}').toolbarMinimized; } catch { return false; }
+  });
+  const [statusMinimized, setStatusMinimized] = useState<boolean>(() => {
+    try { return !!JSON.parse(localStorage.getItem('fttx:main-ui') || '{}').statusMinimized; } catch { return false; }
+  });
+  const [fitSeq, setFitSeq] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [openBox, setOpenBox] = useState<NetElement | null>(null);
@@ -221,6 +251,20 @@ export default function App() {
     setDockCollapsed(false);
   }, []);
 
+  // Guardar estado de minimización de barras principales
+  useEffect(() => {
+    try {
+      localStorage.setItem('fttx:main-ui', JSON.stringify({ toolbarMinimized, statusMinimized }));
+    } catch {}
+  }, [toolbarMinimized, statusMinimized]);
+
+  // Auto-cerrar notificaciones informativas después de 5 s
+  useEffect(() => {
+    if (!info) return;
+    const t = window.setTimeout(() => setInfo(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [info]);
+
   // Atajos de teclado estilo FiberQ
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -253,9 +297,10 @@ export default function App() {
       if (key === 'e') { switchMode({ kind: 'editCable' }); return; }
       if (key === 'l') { switchMode({ kind: 'flashlight' }); return; }
       if (key === 'f') { switchMode({ kind: 'coverage' }); return; }
-      if (key === 'b') { switchMode({ kind: 'budget' }); return; }
+      if (key === 'b') { switchMode(mode.kind === 'budget' ? { kind: 'select' } : { kind: 'budget' }); return; }
       if (key === 'u') { setUnifilarOpen(true); return; }
       if (key === 'i') { switchMode({ kind: 'poles' }); return; }
+      if (key === 'm') { setToolbarMinimized(m => !m); return; }
       const idx = Number(e.key) - 1;
       if (idx >= 0 && idx < ADD_KEYS.length) {
         switchMode({ kind: 'add', type: ADD_KEYS[idx] });
@@ -523,21 +568,35 @@ export default function App() {
     }
   })();
 
+  const budgetSummary = autoBudget?.summary;
+  const hasBudgetPaths = (budgetSummary?.total ?? 0) > 0;
+  const miniBudgetState: 'ok' | 'bad' | 'idle' = !hasBudgetPaths ? 'idle' : budgetSummary!.failCount > 0 ? 'bad' : 'ok';
+  const miniBudgetText = autoBudgetLoading && !autoBudget
+    ? 'Óptica…'
+    : !hasBudgetPaths
+      ? 'Óptica'
+      : budgetSummary!.failCount > 0
+        ? `${budgetSummary!.worstRxDbm ?? ''} dBm · ${budgetSummary!.failCount} al.`
+        : `${budgetSummary!.worstRxDbm ?? ''} dBm · OK`;
+
   return (
     <div className="app">
-      <TopToolbar
-        mode={mode}
-        onSwitchMode={switchMode}
-        showPoles={showPoles}
-        onTogglePoles={() => setShowPoles(s => !s)}
-        poleCount={poles.length}
-        hasFlash={!!flash}
-        autoBudget={autoBudget}
-        autoBudgetLoading={autoBudgetLoading}
-        unifilarOpen={unifilarOpen}
-        onOpenUnifilar={() => setUnifilarOpen(o => !o)}
-        onExport={fmt => download(`/api/v1/export/map.${fmt}`)}
-      />
+      {!toolbarMinimized && (
+        <TopToolbar
+          mode={mode}
+          onSwitchMode={switchMode}
+          showPoles={showPoles}
+          onTogglePoles={() => setShowPoles(s => !s)}
+          poleCount={poles.length}
+          hasFlash={!!flash}
+          autoBudget={autoBudget}
+          autoBudgetLoading={autoBudgetLoading}
+          unifilarOpen={unifilarOpen}
+          onOpenUnifilar={() => setUnifilarOpen(o => !o)}
+          onExport={fmt => download(`/api/v1/export/map.${fmt}`)}
+          onMinimize={() => setToolbarMinimized(true)}
+        />
+      )}
 
       <main className={`map-stage mode-${mode.kind}`}>
         <MapContainer
@@ -550,6 +609,7 @@ export default function App() {
           <ZoomControl position="bottomright" />
           <BaseLayers googleKey={config.googleMapsKey} onFallback={setInfo} />
           <FitToData elements={elements} mapCenter={config.mapCenter} loaded={loaded} configLoaded={configLoaded} />
+          <FitNow elements={elements} mapCenter={config.mapCenter} fitSeq={fitSeq} />
           <ClickHandler onClick={onMapClick} />
           <CursorTracker onMove={setCursorPos} />
           <MapFocus target={focusTarget} />
@@ -676,6 +736,57 @@ export default function App() {
           )}
         </MapContainer>
 
+        {/* Píldora flotante para restaurar barra superior si está minimizada */}
+        {toolbarMinimized && (
+          <div id="tb-restore-pill" className="toolbar-mini-pill unifilar-no-print">
+            <button
+              id="tb-restore"
+              type="button"
+              className="tb-btn"
+              title="Mostrar barra superior (M)"
+              onClick={() => setToolbarMinimized(false)}
+            >
+              <IconBrand />
+              <span>▾ Herramientas</span>
+            </button>
+            <button
+              type="button"
+              className={`tb-budget-pill ${miniBudgetState} ${mode.kind === 'budget' ? 'active' : ''}`}
+              title="Presupuesto óptico automático (B)"
+              onClick={() => switchMode(mode.kind === 'budget' ? { kind: 'select' } : { kind: 'budget' })}
+            >
+              <span className="pill-dot" />
+              <span>{miniBudgetText}</span>
+            </button>
+            <button
+              type="button"
+              className={`tb-btn tb-icon-only ${unifilarOpen ? 'active' : ''}`}
+              title="Diagrama unifilar (U)"
+              aria-label="Diagrama unifilar"
+              onClick={() => setUnifilarOpen(o => !o)}
+            >
+              <IconUnifilar />
+            </button>
+            {mode.kind !== 'select' && (
+              <>
+                <span className="tb-sep" aria-hidden="true" />
+                <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                  {mode.kind === 'add' ? TYPE_STYLE[mode.type].label : dockMeta[mode.kind].title}
+                </span>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="Volver a Seleccionar (Esc)"
+                  aria-label="Volver a Seleccionar"
+                  onClick={() => switchMode({ kind: 'select' })}
+                >
+                  <IconClose />
+                </button>
+              </>
+            )}
+          </div>
+        )}
+
         {/* Píldora flotante para colocación rápida de elementos */}
         {mode.kind === 'add' && (
           <div className="mode-pill" role="status">
@@ -693,28 +804,32 @@ export default function App() {
 
         {/* Panel contextual flotante (solo visible cuando la herramienta activa lo requiere) */}
         {showDock && (
-          <aside className={`tool-dock ${mode.kind === 'budget' ? 'tool-dock-wide' : ''} ${dockCollapsed ? 'collapsed' : ''}`}>
-            <div className="tool-dock-head">
+          <aside className={`tool-dock ${mode.kind === 'budget' ? 'tool-dock-wide' : ''} ${dockCollapsed ? 'collapsed' : ''} ${toolbarMinimized ? 'dock-below-mini' : ''}`}>
+            <div className="tool-dock-head" onDoubleClick={() => setDockCollapsed(c => !c)} title="Doble clic para contraer o expandir">
               <div className="tool-dock-title">
                 {dockMeta[mode.kind].icon}
                 <span>{dockMeta[mode.kind].title}</span>
               </div>
               <div className="tool-dock-actions">
                 <button
+                  id="dock-toggle"
                   type="button"
-                  className="icon-btn"
-                  title={dockCollapsed ? 'Expandir panel' : 'Contraer panel'}
-                  aria-label={dockCollapsed ? 'Expandir panel' : 'Contraer panel'}
-                  onClick={() => setDockCollapsed(c => !c)}
+                  className={`dock-action-btn ${dockCollapsed ? 'is-expand' : ''}`}
+                  title={dockCollapsed ? 'Expandir panel' : 'Minimizar panel'}
+                  aria-label={dockCollapsed ? 'Expandir panel' : 'Minimizar panel'}
+                  onClick={e => { e.stopPropagation(); setDockCollapsed(c => !c); }}
+                  onDoubleClick={e => e.stopPropagation()}
                 >
-                  {dockCollapsed ? <IconExpand /> : <IconCollapse />}
+                  {dockCollapsed ? '▾ Expandir' : <IconCollapse />}
                 </button>
                 <button
+                  id="dock-close"
                   type="button"
-                  className="icon-btn"
+                  className="dock-action-btn is-close"
                   title="Cerrar herramienta (Esc)"
                   aria-label="Cerrar herramienta"
-                  onClick={() => switchMode({ kind: 'select' })}
+                  onClick={e => { e.stopPropagation(); switchMode({ kind: 'select' }); }}
+                  onDoubleClick={e => e.stopPropagation()}
                 >
                   <IconClose />
                 </button>
@@ -888,6 +1003,29 @@ export default function App() {
           </aside>
         )}
 
+        <button
+          id="map-fit-btn"
+          type="button"
+          className="map-fit-btn unifilar-no-print"
+          title="Encuadrar toda la red en el mapa"
+          aria-label="Encuadrar toda la red"
+          onClick={() => setFitSeq(n => n + 1)}
+        >
+          <IconFocus />
+        </button>
+
+        {statusMinimized && (
+          <button
+            id="status-restore"
+            type="button"
+            className="status-mini-pill unifilar-no-print"
+            title="Mostrar barra de estado"
+            onClick={() => setStatusMinimized(false)}
+          >
+            ▴ Estado · {elements.length - poles.length} elem · {cables.length} cab
+          </button>
+        )}
+
         {/* Notificaciones flotantes */}
         {(info || error) && (
           <div className="toast-stack">
@@ -907,21 +1045,33 @@ export default function App() {
         )}
       </main>
 
-      <footer className="status-bar">
-        <span className="status-mode">{modeStatusText}</span>
-        <div className="status-right">
-          <span className="status-coords" title="Coordenadas del cursor">
-            {cursorPos ? `${cursorPos[0].toFixed(5)}, ${cursorPos[1].toFixed(5)}` : '—'}
-          </span>
-          <span className="status-counts">
-            {elements.length - poles.length} elementos · {poles.length} postes · {cables.length} cables
-          </span>
-          <span className="status-legend">
-            <span className="legend-dot empty" />Vacío
-            <span className="legend-dot planned" />Proyecto
-          </span>
-        </div>
-      </footer>
+      {!statusMinimized && (
+        <footer className="status-bar">
+          <span className="status-mode">{modeStatusText}</span>
+          <div className="status-right">
+            <span className="status-coords" title="Coordenadas del cursor">
+              {cursorPos ? `${cursorPos[0].toFixed(5)}, ${cursorPos[1].toFixed(5)}` : '—'}
+            </span>
+            <span className="status-counts">
+              {elements.length - poles.length} elementos · {poles.length} postes · {cables.length} cables
+            </span>
+            <span className="status-legend">
+              <span className="legend-dot empty" />Vacío
+              <span className="legend-dot planned" />Proyecto
+            </span>
+            <button
+              id="status-minimize"
+              type="button"
+              className="status-min-btn"
+              title="Minimizar barra de estado"
+              aria-label="Minimizar barra de estado"
+              onClick={() => setStatusMinimized(true)}
+            >
+              ▾
+            </button>
+          </div>
+        </footer>
+      )}
 
       {openBox && (
         <BoxEditor

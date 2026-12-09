@@ -4,6 +4,7 @@ import {
 } from '../api';
 import { HAS_DIAGRAM, TYPE_STYLE } from '../elementTypes';
 import { fiberTia, TiaColor, tiaColor } from '../tia598';
+import { IconMaximize, IconRestore } from './Icons';
 
 /** Muestra de color TIA-598 (con franja si corresponde) */
 function Swatch({ x, y, c, w = 10, h = 10 }: { x: number; y: number; c: TiaColor; w?: number; h?: number }) {
@@ -103,8 +104,23 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
   const [batchKind, setBatchKind] = useState<'fusion' | 'conector'>('fusion');
   const [batchA, setBatchA] = useState<End[]>([]);
   const [batchB, setBatchB] = useState<End[]>([]);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [toolbarCollapsed, setToolbarCollapsed] = useState(false);
+  const [hintHidden, setHintHidden] = useState<boolean>(() => {
+    try { return localStorage.getItem('fttx:box-hint-hidden') === '1'; } catch { return false; }
+  });
+  const [zoom, setZoom] = useState(1);
+  const [traceCollapsed, setTraceCollapsed] = useState(false);
+  const [isPanning, setIsPanning] = useState(false);
   const svgRef = useRef<SVGSVGElement>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const panRef = useRef<{ startX: number; startY: number; scrollLeft: number; scrollTop: number; moved: boolean } | null>(null);
   const suppressClickRef = useRef(0);
+
+  const toggleHintHidden = (hidden: boolean) => {
+    setHintHidden(hidden);
+    try { localStorage.setItem('fttx:box-hint-hidden', hidden ? '1' : '0'); } catch {}
+  };
 
   const load = useCallback(async () => {
     try {
@@ -495,17 +511,71 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
     );
   };
 
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || !layout) return;
+    const onWheel = (ev: WheelEvent) => {
+      if (!ev.ctrlKey && !ev.metaKey) return;
+      ev.preventDefault();
+      const delta = ev.deltaY < 0 ? 0.1 : -0.1;
+      setZoom(z => Math.min(2.0, Math.max(0.5, Number((z + delta).toFixed(2)))));
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [layout]);
+
+  useEffect(() => {
+    if (!isPanning) return;
+    const onWinMove = (ev: MouseEvent) => {
+      const p = panRef.current;
+      const el = wrapRef.current;
+      if (!p || !el) return;
+      const dx = ev.clientX - p.startX;
+      const dy = ev.clientY - p.startY;
+      if (!p.moved && Math.hypot(dx, dy) > 3) p.moved = true;
+      el.scrollLeft = p.scrollLeft - dx;
+      el.scrollTop = p.scrollTop - dy;
+    };
+    const onWinUp = () => {
+      if (panRef.current?.moved) suppressClickRef.current = Date.now() + 150;
+      panRef.current = null;
+      setIsPanning(false);
+    };
+    window.addEventListener('mousemove', onWinMove);
+    window.addEventListener('mouseup', onWinUp);
+    return () => {
+      window.removeEventListener('mousemove', onWinMove);
+      window.removeEventListener('mouseup', onWinUp);
+    };
+  }, [isPanning]);
+
+  const startPan = (ev: React.MouseEvent<HTMLDivElement>) => {
+    const el = wrapRef.current;
+    if (!el || drag) return;
+    if (ev.button === 1) {
+      ev.preventDefault();
+      panRef.current = { startX: ev.clientX, startY: ev.clientY, scrollLeft: el.scrollLeft, scrollTop: el.scrollTop, moved: false };
+      setIsPanning(true);
+      return;
+    }
+    if (ev.button !== 0) return;
+    const target = ev.target as Element | null;
+    if (target?.closest('.cable-group, .splitter, .equipment, .end, .conn, button, a, input, select')) return;
+    panRef.current = { startX: ev.clientX, startY: ev.clientY, scrollLeft: el.scrollLeft, scrollTop: el.scrollTop, moved: false };
+    setIsPanning(true);
+  };
+
   const hint = batchMode
     ? `Conexión múltiple (${batchKind}): haz clic en un extremo de origen y luego en su destino; repite por cada par.`
     : flashMode
       ? `Linterna: haz clic en un puerto de OLT, un hilo o un splitter para iluminar el recorrido ${direction === 'down' ? 'hacia los clientes' : 'hacia el nodo'}.`
       : pending
         ? 'Ahora haz clic en el extremo de destino (o en el mismo para cancelar).'
-        : 'Arrastra cables, splitters o equipos para acomodar · Clic en dos extremos para conectar · Supr/Eliminar borra (Ctrl+Z deshace) · Doble clic en cable abre el otro extremo.';
+        : 'Arrastra cables, splitters o equipos · Arrastra el fondo para mover · Ctrl+Rueda para zoom · Doble clic en cable abre el otro extremo.';
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" onClick={e => e.stopPropagation()}>
+    <div className={`modal-backdrop ${fullscreen ? 'is-fullscreen' : ''}`} onClick={onClose}>
+      <div className={`modal ${fullscreen ? 'is-fullscreen' : ''}`} onClick={e => e.stopPropagation()}>
         <header>
           <div className="row" style={{ marginTop: 0, alignItems: 'center' }}>
             {backLabel && onGoBack && (
@@ -516,11 +586,30 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
             <h3><span className="dot" style={{ background: TYPE_STYLE[element.type]?.color }} /> {TYPE_STYLE[element.type]?.label} · {element.name}</h3>
           </div>
           <div className="row" style={{ marginTop: 0 }}>
+            <button
+              type="button"
+              id="diag-toggle-bars"
+              className={`modal-head-btn ${toolbarCollapsed ? 'active' : ''}`}
+              title={toolbarCollapsed ? 'Mostrar barra de herramientas' : 'Minimizar barra de herramientas'}
+              onClick={() => setToolbarCollapsed(c => !c)}
+            >
+              {toolbarCollapsed ? '▾ Barra' : '▴ Barra'}
+            </button>
+            <button
+              type="button"
+              id="diag-fullscreen"
+              className={`modal-head-btn ${fullscreen ? 'active' : ''}`}
+              title={fullscreen ? 'Restaurar tamaño de ventana' : 'Pantalla completa'}
+              aria-label={fullscreen ? 'Restaurar tamaño de ventana' : 'Pantalla completa'}
+              onClick={() => setFullscreen(f => !f)}
+            >
+              {fullscreen ? <IconRestore /> : <IconMaximize />}
+            </button>
             <button onClick={onEditData}>Datos del elemento</button>
             <button onClick={onClose}>Guardar y cerrar</button>
           </div>
         </header>
-        <div className="toolbar">
+        <div className={`toolbar ${toolbarCollapsed ? 'box-toolbar-collapsed' : ''}`}>
           <button title="Agregar equipo (OLT, ODF, ONU…)" onClick={() => setToolModal('equipment')}>＋ Equipo</button>
           <button title="Agregar splitter óptico" onClick={() => setToolModal('splitter')}>⧉ Splitter</button>
           <button className={flashMode ? 'flash-on' : ''} title="Iluminar el recorrido de la luz" onClick={() => setToolModal('flashlight')}>🔦 Linterna</button>
@@ -528,6 +617,22 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
           <button disabled={!undoStack.length || busy} title="Deshacer última conexión o desconexión (Ctrl+Z)" onClick={() => void undoLast()}>↩ Deshacer</button>
           <button id="diag-reset-layout" disabled={busy} title="Restablecer posición automática de cables, splitters y equipos" onClick={() => void resetLayout()}>↺ Ordenar</button>
           <button className="danger" disabled={!sel || busy} title="Eliminar el elemento o conexión seleccionada (Supr)" onClick={() => void deleteSelected()}>🗑 Eliminar</button>
+          {hintHidden && (
+            <button
+              type="button"
+              id="diag-show-hint"
+              className="modal-head-btn"
+              title="Mostrar barra de ayuda"
+              onClick={() => toggleHintHidden(false)}
+            >
+              ?
+            </button>
+          )}
+          <div className="box-zoom-grp" role="group" aria-label="Zoom del diagrama de caja">
+            <button type="button" id="diag-zoom-out" title="Alejar diagrama" onClick={() => setZoom(z => Math.max(0.5, Number((z - 0.15).toFixed(2))))}>−</button>
+            <button type="button" id="diag-zoom-fit" title="Restablecer zoom (100%)" onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
+            <button type="button" id="diag-zoom-in" title="Acercar diagrama" onClick={() => setZoom(z => Math.min(2.0, Number((z + 0.15).toFixed(2))))}>+</button>
+          </div>
         </div>
 
         {batchMode && (
@@ -651,10 +756,27 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
         )}
 
         {err && <div className="error" onClick={() => setErr(null)}>{err}</div>}
-        <p className="hint">{hint}</p>
+        {!toolbarCollapsed && !hintHidden && (
+          <div className="hint unifilar-hint-bar">
+            <span>{hint}</span>
+            <button
+              type="button"
+              id="diag-min-hint"
+              className="uni-min-btn"
+              title="Ocultar barra de ayuda"
+              onClick={() => toggleHintHidden(true)}
+            >
+              ✕
+            </button>
+          </div>
+        )}
 
         {d && layout && (
-          <div className="diagram-wrap">
+          <div
+            ref={wrapRef}
+            className={`diagram-wrap ${isPanning ? 'is-panning' : 'can-pan'}`}
+            onMouseDown={startPan}
+          >
             {!d.cables.length && !d.equipment.length && (
               <p className="muted">
                 {element.type === 'NODO'
@@ -662,8 +784,16 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
                   : 'Este elemento no tiene cables. Traza cables hacia/desde él en el mapa.'}
               </p>
             )}
-            <svg ref={svgRef} viewBox={`0 0 ${layout.width} ${layout.height}`} className={`diagram ${flash ? 'flashing' : ''} ${drag?.moved ? 'unifilar-dragging' : ''}`}
-              onMouseMove={onMove} onMouseUp={onUp} onMouseLeave={onUp} onClick={() => setSel(null)}>
+            <svg
+              ref={svgRef}
+              viewBox={`0 0 ${layout.width} ${layout.height}`}
+              className={`diagram ${flash ? 'flashing' : ''} ${drag?.moved ? 'unifilar-dragging' : ''}`}
+              style={zoom !== 1 ? { width: Math.round(layout.width * zoom), minWidth: Math.round(layout.width * zoom) } : undefined}
+              onMouseMove={onMove}
+              onMouseUp={onUp}
+              onMouseLeave={onUp}
+              onClick={() => { if (Date.now() < suppressClickRef.current) return; setSel(null); }}
+            >
               {/* Cables */}
               {layout.blocks.map(({ cable, x, y, h, side }) => {
                 const canNavigate = Boolean(
@@ -809,23 +939,45 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
         )}
 
         {flash && (
-          <div className="trace">
+          <div className={`trace ${traceCollapsed ? 'collapsed' : ''}`}>
             <div className="trace-head">
               <h4>🔦 Recorrido de la luz {flash.direction === 'down' ? 'hacia los clientes' : 'hacia el nodo'}
                 {flash.start.power != null && <span className="muted"> · inicio {flash.start.power} dBm</span>}</h4>
-              <button className="primary" onClick={() => onShowOnMap(flash)}>Ver recorrido en el mapa</button>
+              <div className="row" style={{ marginTop: 0, alignItems: 'center' }}>
+                <button className="primary" onClick={() => onShowOnMap(flash)}>Ver recorrido en el mapa</button>
+                <button
+                  type="button"
+                  id="diag-trace-toggle"
+                  title={traceCollapsed ? 'Expandir detalles' : 'Minimizar detalles'}
+                  onClick={() => setTraceCollapsed(c => !c)}
+                >
+                  {traceCollapsed ? '▾' : '▴'}
+                </button>
+                <button
+                  type="button"
+                  id="diag-trace-close"
+                  title="Cerrar resultado de linterna"
+                  onClick={() => setFlash(null)}
+                >
+                  ✕
+                </button>
+              </div>
             </div>
-            <div className="steps">
-              {flash.keyPoints.length ? flash.keyPoints.map((k, i) => (
-                <span key={i} className={`step step-${k.type}`}>
-                  {k.type === 'splitter' && <>Splitter 1:{k.ratio} @ {k.element}</>}
-                  {k.type === 'receptor' && <>{k.name} @ {k.element}</>}
-                  {k.type === 'olt' && <>OLT {k.name} PON {k.port}</>}
-                  {k.power != null && <b> {k.power} dBm</b>}
-                </span>
-              )) : <span className="muted">La luz no llega a ningún splitter ni receptor desde aquí.</span>}
-            </div>
-            <p className="muted">{flash.cables.length} cables y {flash.fibers.length} hilos iluminados.</p>
+            {!traceCollapsed && (
+              <>
+                <div className="steps">
+                  {flash.keyPoints.length ? flash.keyPoints.map((k, i) => (
+                    <span key={i} className={`step step-${k.type}`}>
+                      {k.type === 'splitter' && <>Splitter 1:{k.ratio} @ {k.element}</>}
+                      {k.type === 'receptor' && <>{k.name} @ {k.element}</>}
+                      {k.type === 'olt' && <>OLT {k.name} PON {k.port}</>}
+                      {k.power != null && <b> {k.power} dBm</b>}
+                    </span>
+                  )) : <span className="muted">La luz no llega a ningún splitter ni receptor desde aquí.</span>}
+                </div>
+                <p className="muted">{flash.cables.length} cables y {flash.fibers.length} hilos iluminados.</p>
+              </>
+            )}
           </div>
         )}
       </div>
