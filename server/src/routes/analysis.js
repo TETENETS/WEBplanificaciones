@@ -1,11 +1,36 @@
 import { query } from '../db.js';
 import { linkBudget, PON_CLASSES, SPLITTER_LOSS_DB } from '../budget.js';
+import { loadNetwork, autoNetworkBudget, buildUnifilar } from '../light.js';
 
 export default async function analysisRoutes(app) {
   // Presupuesto óptico manual
   app.post('/budget', async (req, reply) => {
     try {
       return linkBudget(req.body || {});
+    } catch (e) {
+      return reply.code(400).send({ error: e.message });
+    }
+  });
+
+  // Presupuesto óptico automático calculado desde todas las OLT conectadas
+  app.get('/budget/auto', async (req, reply) => {
+    try {
+      const ponClass = req.query?.ponClass || 'GPON B+';
+      const marginDb = req.query?.marginDb !== undefined ? Number(req.query.marginDb) : 3;
+      const net = await loadNetwork();
+      return autoNetworkBudget(net, { ponClass, marginDb });
+    } catch (e) {
+      return reply.code(400).send({ error: e.message });
+    }
+  });
+
+  // Diagrama unifilar generado automáticamente desde cables, equipos, splitters y conexiones
+  app.get('/unifilar', async (req, reply) => {
+    try {
+      const ponClass = req.query?.ponClass || 'GPON B+';
+      const marginDb = req.query?.marginDb !== undefined ? Number(req.query.marginDb) : 3;
+      const net = await loadNetwork();
+      return buildUnifilar(net, { ponClass, marginDb });
     } catch (e) {
       return reply.code(400).send({ error: e.message });
     }

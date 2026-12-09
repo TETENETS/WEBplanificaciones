@@ -64,7 +64,9 @@ export default async function diagramRoutes(app) {
     const cables = (await query(
       `SELECT c.id, c.name, c.fiber_count, c.fibers_per_tube,
               CASE WHEN c.to_element_id = $1 THEN 'in' ELSE 'out' END AS direction,
-              CASE WHEN c.to_element_id = $1 THEN fe.name ELSE te.name END AS remote_name
+              CASE WHEN c.to_element_id = $1 THEN fe.id ELSE te.id END AS remote_element_id,
+              CASE WHEN c.to_element_id = $1 THEN fe.name ELSE te.name END AS remote_name,
+              CASE WHEN c.to_element_id = $1 THEN fe.type ELSE te.type END AS remote_type
          FROM cables c
          LEFT JOIN elements fe ON fe.id = c.from_element_id
          LEFT JOIN elements te ON te.id = c.to_element_id

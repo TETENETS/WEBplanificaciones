@@ -11,6 +11,14 @@ export const PON_CLASSES = {
 // Nombres anteriores/alternativos, para no romper datos ya guardados.
 const PON_ALIASES = { 'XGS-PON N1': 'XGS-PON' };
 
+export function resolvePonClass(ponClass) {
+  const name = ponClass || 'GPON B+';
+  const canonical = PON_CLASSES[name] ? name : PON_ALIASES[name];
+  const cls = canonical ? PON_CLASSES[canonical] : null;
+  if (!cls) throw new Error(`Clase PON desconocida: ${ponClass}`);
+  return { name: canonical, ...cls };
+}
+
 /**
  * @param {object} p
  * @param {number} p.lengthKm  longitud total de fibra
@@ -35,9 +43,7 @@ export function linkBudget(p) {
   }, 0);
   const margin = p.marginDb ?? 3;
   const total = fiberLoss + fusionLoss + connectorLoss + splitterLoss + margin;
-  const name = p.ponClass || 'GPON B+';
-  const cls = PON_CLASSES[name] ?? PON_CLASSES[PON_ALIASES[name]];
-  if (!cls) throw new Error(`Clase PON desconocida: ${p.ponClass}`);
+  const cls = resolvePonClass(p.ponClass);
   const available = cls.txMin - cls.rxSens;
   const rxPower = cls.txMin - (total - margin);
   const r = n => Math.round(n * 100) / 100;

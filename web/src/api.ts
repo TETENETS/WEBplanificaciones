@@ -40,7 +40,9 @@ export interface DiagramCable {
   fiber_count: number;
   fibers_per_tube: number;
   direction: 'in' | 'out';
+  remote_element_id: number | null;
   remote_name: string | null;
+  remote_type: ElementType | null;
   fibers: Fiber[];
 }
 
@@ -188,6 +190,10 @@ export const api = {
   coverage: (lat: number, lng: number, radius: number) =>
     req<CoverageResult>('GET', `/coverage?lat=${lat}&lng=${lng}&radius=${radius}`),
   budget: (p: BudgetInput) => req<BudgetResult>('POST', '/budget', p),
+  autoBudget: (ponClass = 'GPON B+', marginDb = 3) =>
+    req<AutoBudgetResult>('GET', `/budget/auto?ponClass=${encodeURIComponent(ponClass)}&marginDb=${encodeURIComponent(marginDb)}`),
+  unifilar: (ponClass = 'GPON B+', marginDb = 3) =>
+    req<UnifilarResult>('GET', `/unifilar?ponClass=${encodeURIComponent(ponClass)}&marginDb=${encodeURIComponent(marginDb)}`),
 };
 
 export interface CoverageNap {
@@ -202,4 +208,166 @@ export interface BudgetInput {
 export interface BudgetResult {
   breakdown: Record<string, number>; totalLossDb: number; availableBudgetDb: number;
   estimatedRxDbm: number; ok: boolean; remainingDb: number;
+}
+
+export interface AutoBudgetPath {
+  oltId: number;
+  oltName: string;
+  oltElementId: number;
+  oltElementName: string;
+  oltPort: number;
+  launchDbm: number;
+  targetType: 'splitter' | 'receptor';
+  targetName: string;
+  targetKind: string;
+  elementId: number;
+  elementName: string;
+  elementType: string;
+  lat: number | null;
+  lng: number | null;
+  opticalLossDb: number;
+  marginDb: number;
+  totalLossDb: number;
+  availableBudgetDb: number;
+  rxDbm: number;
+  remainingDb: number;
+  ok: boolean;
+  cablesCount: number;
+}
+
+export interface AutoBudgetSummary {
+  total: number;
+  okCount: number;
+  failCount: number;
+  worstRxDbm: number | null;
+  worstLossDb: number | null;
+  worstRemainingDb: number | null;
+}
+
+export interface AutoBudgetResult {
+  ponClass: string;
+  txMinDbm: number;
+  rxSensDbm: number;
+  availableBudgetDb: number;
+  marginDb: number;
+  paths: AutoBudgetPath[];
+  summary: AutoBudgetSummary;
+}
+
+export interface UnifilarFiber {
+  id: number;
+  number: number;
+  tube: number;
+  color: string;
+  tubeColor: string | null;
+  used: boolean;
+  lit: boolean;
+  powerDbm: number | null;
+}
+
+export interface UnifilarConnection {
+  id: number;
+  a_kind: EndKind;
+  a_id: number;
+  a_port: number;
+  b_kind: EndKind;
+  b_id: number;
+  b_port: number;
+  kind: 'fusion' | 'conector';
+  isContinuity: boolean;
+  role: 'continuity' | 'splitter_in' | 'splitter_out' | 'receiver' | 'equipment';
+  aLabel: string;
+  bLabel: string;
+  aColor: string;
+  bColor: string;
+  powerDbm: number | null;
+}
+
+export interface UnifilarNode {
+  id: number;
+  type: ElementType;
+  name: string;
+  status: string;
+  layer: number;
+  order: number;
+  detached: boolean;
+  isolated: boolean;
+  equipment: {
+    id: number;
+    kind: EquipmentKind;
+    name: string;
+    slots: number;
+    ports: number;
+    launchDbm: number | null;
+    connectedPorts: number;
+    activePorts: number[];
+    rxDbm: number | null;
+  }[];
+  splitters: {
+    id: number;
+    name: string;
+    ratio: number;
+    level: number;
+    inputDbm: number | null;
+    outputDbm: number | null;
+    usedOutputs: number;
+    usedPortNumbers: number[];
+  }[];
+  fusions: number;
+  connectors: number;
+  continuities: number;
+  connections: UnifilarConnection[];
+  rxDbm: number | null;
+  budgetOk: boolean | null;
+}
+
+export interface UnifilarEdge {
+  id: number;
+  name: string;
+  fromElementId: number;
+  toElementId: number;
+  fiberCount: number;
+  fibersPerTube: number;
+  usedFibers: number;
+  litFibers: number;
+  lengthM: number;
+  lossDb: number;
+  activeFibers: { id: number; number: number; color: string; powerDbm: number | null }[];
+  fibers: UnifilarFiber[];
+}
+
+export interface UnifilarOltPort {
+  key: string;
+  oltId: number;
+  oltName: string;
+  elementId: number;
+  elementName: string;
+  port: number;
+  launchDbm: number;
+  litElementIds: number[];
+  litCableIds: number[];
+  litFiberIds: number[];
+  litConnectionIds: number[];
+}
+
+export interface UnifilarResult {
+  nodes: UnifilarNode[];
+  edges: UnifilarEdge[];
+  oltPorts: UnifilarOltPort[];
+  summary: {
+    elements: number;
+    cables: number;
+    totalLengthM: number;
+    totalFibers: number;
+    usedFibers: number;
+    litFibers: number;
+    splitters: number;
+    fusions: number;
+    connectors: number;
+    continuities: number;
+    ponClass: string;
+    availableBudgetDb: number;
+    okPaths: number;
+    failPaths: number;
+  };
 }

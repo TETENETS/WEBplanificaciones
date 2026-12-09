@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api, Connection, Diagram, EndKind, Equipment, EquipmentKind, Fiber, FlashlightResult, NetElement, Splitter,
 } from '../api';
-import { TYPE_STYLE } from '../elementTypes';
+import { HAS_DIAGRAM, TYPE_STYLE } from '../elementTypes';
 import { fiberTia, TiaColor, tiaColor } from '../tia598';
 
 /** Muestra de color TIA-598 (con franja si corresponde) */
@@ -27,6 +27,7 @@ const ponColor = (e: Equipment, port: number) => tiaColor(((port - 1) % e.ports)
 const W = 1200;
 const ROW = 18;
 const CABLE_W = 190;
+const CABLE_HEAD = 40;
 const SPL_ROW = 16;
 const SPL_W = 60;
 const EQ_W = 130;
@@ -42,8 +43,12 @@ const signalKey = (e: End) =>
         : `eq:${e.id}:${e.port}`;
 
 interface Point { x: number; y: number }
-type ItemRef = { type: 'spl' | 'eq'; id: number };
+type ItemRef = { type: 'spl' | 'eq' | 'cab'; id: number };
+type DragState = (ItemRef & { dx: number; dy: number; startX: number; startY: number; moved: boolean }) | null;
 type Selection = { type: 'conn' | 'spl' | 'eq'; id: number } | null;
+type UndoEntry =
+  | { type: 'create'; ids: number[] }
+  | { type: 'delete'; conn: Omit<Connection, 'id'> };
 
 const isReceiver = (k: EquipmentKind) => !['OLT', 'ODF'].includes(k);
 const EQ_LABEL: Record<EquipmentKind, string> = {
@@ -56,16 +61,30 @@ function equipmentHeight(e: Equipment) {
   return 30 + n * ROW;
 }
 
-export default function BoxEditor({ element, onClose, onShowOnMap, onEditData }: {
+function readCablePos(elementId: number): Record<number, Point> {
+  try {
+    const raw = localStorage.getItem(`fttx:box-cable-pos:${elementId}`);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
+
+export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, onNavigateElement, backLabel, onGoBack }: {
   element: NetElement;
   onClose: () => void;
   onShowOnMap: (r: FlashlightResult) => void;
   onEditData: () => void;
+  onNavigateElement?: (elementId: number) => void;
+  backLabel?: string | null;
+  onGoBack?: () => void;
 }) {
   const [d, setD] = useState<Diagram | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [pending, setPending] = useState<End | null>(null);
   const [sel, setSel] = useState<Selection>(null);
+  const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
+  const [busy, setBusy] = useState(false);
   const [ratio, setRatio] = useState(8);
   const [level, setLevel] = useState(1);
   const [allowsClient, setAllowsClient] = useState(true);
@@ -73,8 +92,9 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData }:
   const [eqSlots, setEqSlots] = useState(1);
   const [eqPorts, setEqPorts] = useState(8);
   const [eqPower, setEqPower] = useState(5);
-  const [drag, setDrag] = useState<(ItemRef & { dx: number; dy: number }) | null>(null);
+  const [drag, setDrag] = useState<DragState>(null);
   const [pos, setPos] = useState<Record<string, Point>>({});
+  const [cablePos, setCablePos] = useState<Record<number, Point>>(() => readCablePos(element.id));
   const [flashMode, setFlashMode] = useState(false);
   const [direction, setDirection] = useState<'down' | 'up'>('down');
   const [flash, setFlash] = useState<FlashlightResult | null>(null);
@@ -84,6 +104,7 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData }:
   const [batchA, setBatchA] = useState<End[]>([]);
   const [batchB, setBatchB] = useState<End[]>([]);
   const svgRef = useRef<SVGSVGElement>(null);
+  const suppressClickRef = useRef(0);
 
   const load = useCallback(async () => {
     try {
@@ -93,26 +114,44 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData }:
       setErr((e as Error).message);
     }
   }, [element.id]);
-  useEffect(() => { load(); }, [load]);
+
+  useEffect(() => {
+    setPending(null);
+    setSel(null);
+    setFlash(null);
+    setBatchA([]);
+    setBatchB([]);
+    setBatchMode(false);
+    setToolModal(null);
+    setUndoStack([]);
+    setErr(null);
+    setCablePos(readCablePos(element.id));
+    setEqKind(element.type === 'CLIENTE' ? 'ONU' : 'OLT');
+    load();
+  }, [element.id, element.type, load]);
 
   const layout = useMemo(() => {
     if (!d) return null;
     const points = new Map<string, Point>();
     const blocks: { cable: Diagram['cables'][0]; x: number; y: number; h: number; side: 'in' | 'out' }[] = [];
     const place = (side: 'in' | 'out') => {
-      let y = 30;
+      let yDefault = 30;
+      let maxBottom = 30;
       for (const c of d.cables.filter(c => c.direction === side)) {
-        const h = 28 + c.fibers.length * ROW;
-        const x = side === 'in' ? 20 : W - 20 - CABLE_W;
+        const h = CABLE_HEAD + c.fibers.length * ROW;
+        const override = pos[`cab:${c.id}`] ?? cablePos[c.id];
+        const x = override ? override.x : (side === 'in' ? 20 : W - 20 - CABLE_W);
+        const y = override ? override.y : yDefault;
         blocks.push({ cable: c, x, y, h, side });
         c.fibers.forEach((f, i) => {
           points.set(endKey({ kind: 'fiber', id: f.id, port: 0 }), {
-            x: side === 'in' ? x + CABLE_W : x, y: y + 28 + i * ROW + ROW / 2,
+            x: side === 'in' ? x + CABLE_W : x, y: y + CABLE_HEAD + i * ROW + ROW / 2,
           });
         });
-        y += h + 24;
+        yDefault += h + 24;
+        maxBottom = Math.max(maxBottom, y + h + 24);
       }
-      return y;
+      return maxBottom;
     };
     const hIn = place('in');
     const hOut = place('out');
@@ -152,8 +191,14 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData }:
       return { ...e, x, y, h };
     });
     const hMid = Math.max(0, ...spl.map(s => s.y + s.h), ...eqs.map(e => e.y + e.h));
-    return { points, blocks, spl, eqs, height: Math.max(hIn, hOut, hMid + 30, 320) };
-  }, [d, pos]);
+    const width = Math.max(
+      W,
+      ...blocks.map(b => b.x + CABLE_W + 30),
+      ...spl.map(s => s.x + SPL_W + 60),
+      ...eqs.map(e => e.x + EQ_W + 30),
+    );
+    return { points, blocks, spl, eqs, width, height: Math.max(hIn, hOut, hMid + 30, 320) };
+  }, [d, pos, cablePos]);
 
   const connectedKeys = useMemo(() => {
     const s = new Set<string>();
@@ -190,31 +235,37 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData }:
     if (flashMode) { runFlash(e); return; }
     if (!pending) { setPending(e); return; }
     if (endKey(pending) === endKey(e)) { setPending(null); return; }
+    setBusy(true);
     try {
-      await api.connect(element.id, {
+      const created = await api.connect(element.id, {
         a_kind: pending.kind, a_id: pending.id, a_port: pending.port,
         b_kind: e.kind, b_id: e.id, b_port: e.port,
         kind: pending.kind === 'equipment' || e.kind === 'equipment' ? 'conector' : 'fusion',
       });
+      setUndoStack(s => [...s, { type: 'create', ids: [created.id] }]);
       setPending(null);
       setFlash(null);
       await load();
     } catch (er) {
       setErr((er as Error).message);
       setPending(null);
+    } finally {
+      setBusy(false);
     }
   };
 
   const runBatch = async () => {
     if (!batchA.length || batchA.length !== batchB.length) return;
+    setBusy(true);
     try {
-      await api.connectBatch(element.id,
+      const created = await api.connectBatch(element.id,
         batchA.map((a, i) => ({
           a_kind: a.kind, a_id: a.id, a_port: a.port,
           b_kind: batchB[i].kind, b_id: batchB[i].id, b_port: batchB[i].port,
         })),
         batchKind,
       );
+      setUndoStack(s => [...s, { type: 'create', ids: created.map(c => c.id) }]);
       setBatchA([]);
       setBatchB([]);
       setBatchMode(false);
@@ -222,6 +273,8 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData }:
       await load();
     } catch (er) {
       setErr((er as Error).message);
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -232,22 +285,59 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData }:
     return pt.matrixTransform(svg.getScreenCTM()!.inverse());
   };
   const startDrag = (ev: React.MouseEvent, item: ItemRef, x: number, y: number) => {
+    if (ev.button !== 0) return;
     ev.stopPropagation();
     const p = toSvg(ev);
-    setDrag({ ...item, dx: p.x - x, dy: p.y - y });
+    setDrag({ ...item, dx: p.x - x, dy: p.y - y, startX: p.x, startY: p.y, moved: false });
   };
   const onMove = (ev: React.MouseEvent) => {
     if (!drag) return;
     const p = toSvg(ev);
-    setPos(s => ({ ...s, [`${drag.type}:${drag.id}`]: { x: Math.round(p.x - drag.dx), y: Math.round(p.y - drag.dy) } }));
+    if (!drag.moved) {
+      if (Math.hypot(p.x - drag.startX, p.y - drag.startY) <= 4) return;
+      setDrag(prev => (prev ? { ...prev, moved: true } : null));
+    }
+    const nx = Math.max(8, Math.round(p.x - drag.dx));
+    const ny = Math.max(8, Math.round(p.y - drag.dy));
+    setPos(s => ({ ...s, [`${drag.type}:${drag.id}`]: { x: nx, y: ny } }));
   };
   const onUp = async () => {
     if (!drag) return;
-    const p = pos[`${drag.type}:${drag.id}`];
+    const key = `${drag.type}:${drag.id}`;
+    const p = pos[key];
+    const wasMoved = drag.moved;
+    const item = { type: drag.type, id: drag.id };
     setDrag(null);
-    if (!p) return;
-    const fn = drag.type === 'spl' ? api.moveSplitter : api.moveEquipment;
-    await fn(drag.id, p.x, p.y).catch(e => setErr(e.message));
+    if (wasMoved) suppressClickRef.current = Date.now() + 150;
+    if (!p || !wasMoved) return;
+    if (item.type === 'cab') {
+      setCablePos(prev => {
+        const next = { ...prev, [item.id]: p };
+        try { localStorage.setItem(`fttx:box-cable-pos:${element.id}`, JSON.stringify(next)); } catch {}
+        return next;
+      });
+      return;
+    }
+    const fn = item.type === 'spl' ? api.moveSplitter : api.moveEquipment;
+    await fn(item.id, p.x, p.y).catch(e => setErr(e.message));
+  };
+
+  const resetLayout = async () => {
+    if (!d || busy) return;
+    setBusy(true);
+    try {
+      setCablePos({});
+      try { localStorage.removeItem(`fttx:box-cable-pos:${element.id}`); } catch {}
+      await Promise.all([
+        ...d.splitters.map(s => api.moveSplitter(s.id, 0, 0)),
+        ...d.equipment.map(e => api.moveEquipment(e.id, 0, 0)),
+      ]);
+      await load();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const addSplitter = async () => {
@@ -275,17 +365,94 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData }:
     } catch (e) { setErr((e as Error).message); }
   };
 
-  const deleteSelected = async () => {
-    if (!sel) return;
+  const deleteSelected = useCallback(async () => {
+    if (!sel || busy) return;
+    setBusy(true);
     try {
-      if (sel.type === 'conn') await api.disconnect(sel.id);
-      else if (sel.type === 'spl') await api.deleteSplitter(sel.id);
-      else await api.deleteEquipment(sel.id);
+      if (sel.type === 'conn') {
+        const target = d?.connections.find(c => c.id === sel.id);
+        await api.disconnect(sel.id);
+        if (target) {
+          setUndoStack(s => [...s, {
+            type: 'delete',
+            conn: {
+              a_kind: target.a_kind, a_id: target.a_id, a_port: target.a_port,
+              b_kind: target.b_kind, b_id: target.b_id, b_port: target.b_port,
+              kind: target.kind,
+            },
+          }]);
+        }
+      } else if (sel.type === 'spl') {
+        await api.deleteSplitter(sel.id);
+        setUndoStack([]);
+      } else {
+        await api.deleteEquipment(sel.id);
+        setUndoStack([]);
+      }
       setSel(null);
       setFlash(null);
       await load();
-    } catch (e) { setErr((e as Error).message); }
-  };
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }, [sel, busy, d, load]);
+
+  const undoLast = useCallback(async () => {
+    if (!undoStack.length || busy) return;
+    const entry = undoStack[undoStack.length - 1];
+    setBusy(true);
+    try {
+      if (entry.type === 'create') {
+        if (entry.ids.length === 1) await api.disconnect(entry.ids[0]);
+        else await api.disconnectBatch(entry.ids);
+      } else {
+        await api.connect(element.id, entry.conn);
+      }
+      setUndoStack(s => s.slice(0, -1));
+      setSel(null);
+      setFlash(null);
+      await load();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }, [undoStack, busy, element.id, load]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (toolModal) return;
+      const t = e.target as HTMLElement | null;
+      const inEditable = !!t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
+      if (inEditable) return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        void undoLast();
+        return;
+      }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && sel) {
+        e.preventDefault();
+        void deleteSelected();
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (pending || sel || batchMode) {
+          setPending(null);
+          setSel(null);
+          setBatchMode(false);
+          setBatchA([]);
+          setBatchB([]);
+        } else {
+          onClose();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [toolModal, undoLast, sel, deleteSelected, pending, batchMode, onClose]);
 
   /** Color TIA-598 de un extremo (hilo, pata de splitter o puerto PON), si lo tiene */
   const endColor = (kind: EndKind, id: number, port: number): TiaColor | null => {
@@ -320,7 +487,9 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData }:
     const cls = ['end', connectedKeys.has(k) ? 'connected' : '', lit ? 'lit' : '', inFlash ? 'flash' : '', isPending ? 'pending' : '', inBatch ? 'batch' : ''].join(' ');
     return (
       <circle key={k} cx={p.x} cy={p.y} r={isPending ? 6 : 4.5} className={cls}
-        onClick={ev => { ev.stopPropagation(); clickEnd(e); }}>
+        onMouseDown={ev => ev.stopPropagation()}
+        onClick={ev => { ev.stopPropagation(); clickEnd(e); }}
+        onDoubleClick={ev => ev.stopPropagation()}>
         <title>{label ? `${label} · ` : ''}{lit ? `Con señal${power != null ? `: ${power} dBm` : ''}` : 'Sin señal'}</title>
       </circle>
     );
@@ -332,13 +501,20 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData }:
       ? `Linterna: haz clic en un puerto de OLT, un hilo o un splitter para iluminar el recorrido ${direction === 'down' ? 'hacia los clientes' : 'hacia el nodo'}.`
       : pending
         ? 'Ahora haz clic en el extremo de destino (o en el mismo para cancelar).'
-        : 'Clic en un extremo y luego en otro para conectar. Arrastra splitters y equipos. Verde relleno = recibe señal.';
+        : 'Arrastra cables, splitters o equipos para acomodar · Clic en dos extremos para conectar · Supr/Eliminar borra (Ctrl+Z deshace) · Doble clic en cable abre el otro extremo.';
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal" onClick={e => e.stopPropagation()}>
         <header>
-          <h3><span className="dot" style={{ background: TYPE_STYLE[element.type]?.color }} /> {TYPE_STYLE[element.type]?.label} · {element.name}</h3>
+          <div className="row" style={{ marginTop: 0, alignItems: 'center' }}>
+            {backLabel && onGoBack && (
+              <button type="button" className="btn-back" title={`Volver al diagrama de ${backLabel}`} onClick={onGoBack}>
+                ← {backLabel}
+              </button>
+            )}
+            <h3><span className="dot" style={{ background: TYPE_STYLE[element.type]?.color }} /> {TYPE_STYLE[element.type]?.label} · {element.name}</h3>
+          </div>
           <div className="row" style={{ marginTop: 0 }}>
             <button onClick={onEditData}>Datos del elemento</button>
             <button onClick={onClose}>Guardar y cerrar</button>
@@ -349,7 +525,9 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData }:
           <button title="Agregar splitter óptico" onClick={() => setToolModal('splitter')}>⧉ Splitter</button>
           <button className={flashMode ? 'flash-on' : ''} title="Iluminar el recorrido de la luz" onClick={() => setToolModal('flashlight')}>🔦 Linterna</button>
           <button className={batchMode ? 'flash-on' : ''} title="Conectar varios pares de extremos en bloque" onClick={() => setToolModal('batch')}>⇉ Conexión múltiple</button>
-          <button className="danger" disabled={!sel} title="Eliminar el elemento seleccionado" onClick={deleteSelected}>🗑 Eliminar</button>
+          <button disabled={!undoStack.length || busy} title="Deshacer última conexión o desconexión (Ctrl+Z)" onClick={() => void undoLast()}>↩ Deshacer</button>
+          <button id="diag-reset-layout" disabled={busy} title="Restablecer posición automática de cables, splitters y equipos" onClick={() => void resetLayout()}>↺ Ordenar</button>
+          <button className="danger" disabled={!sel || busy} title="Eliminar el elemento o conexión seleccionada (Supr)" onClick={() => void deleteSelected()}>🗑 Eliminar</button>
         </div>
 
         {batchMode && (
@@ -484,44 +662,72 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData }:
                   : 'Este elemento no tiene cables. Traza cables hacia/desde él en el mapa.'}
               </p>
             )}
-            <svg ref={svgRef} viewBox={`0 0 ${W} ${layout.height}`} className={`diagram ${flash ? 'flashing' : ''}`}
+            <svg ref={svgRef} viewBox={`0 0 ${layout.width} ${layout.height}`} className={`diagram ${flash ? 'flashing' : ''} ${drag?.moved ? 'unifilar-dragging' : ''}`}
               onMouseMove={onMove} onMouseUp={onUp} onMouseLeave={onUp} onClick={() => setSel(null)}>
               {/* Cables */}
-              {layout.blocks.map(({ cable, x, y, h, side }) => (
-                <g key={cable.id}>
-                  <rect x={x} y={y} width={CABLE_W} height={h} rx={6} className="cable-block" />
-                  <text x={x + 8} y={y + 18} className="cable-title">{side === 'in' ? '⇠ ' : ''}{cable.name}{side === 'out' ? ' ⇢' : ''}</text>
-                  <text x={x + CABLE_W - 8} y={y + 18} textAnchor="end" className="cable-sub">{cable.remote_name ?? ''}</text>
-                  {cable.fibers.map((f, i) => {
-                    const fy = y + 28 + i * ROW + ROW / 2;
-                    const x1 = x + 8;
-                    const x2 = x + CABLE_W;
-                    const lit = flash?.fibers.includes(f.id);
-                    const fc = fiberTia(f.number, cable.fibers_per_tube ?? 12);
-                    const tc = tiaColor(f.tube);
-                    const lx1 = side === 'in' ? x1 + 10 : x;
-                    const lx2 = side === 'in' ? x2 : x2 - 18;
-                    return (
-                      <g key={f.id}>
-                        <Swatch x={side === 'in' ? x1 : x2 - 16} y={fy - 5} w={8} c={tc} />
-                        {lit && <line x1={lx1} y1={fy} x2={lx2} y2={fy} className="glow" />}
-                        <line x1={lx1} y1={fy} x2={lx2} y2={fy} stroke="#0005" strokeWidth={5.5} />
-                        <line x1={lx1} y1={fy} x2={lx2} y2={fy} stroke={fc.hex} strokeWidth={4} className="fiber-line" />
-                        {fc.stripe && <line x1={lx1} y1={fy} x2={lx2} y2={fy} stroke={fc.stripe} strokeWidth={1.6} strokeDasharray="6 5" />}
-                        <text x={side === 'in' ? x1 + 16 : x + 16} y={fy - 4} className="fiber-label">T{f.tube} · F{f.number} · {fc.name}</text>
-                        <title>{`Tubo ${f.tube} (${tc.label}) · Hilo ${f.number} (${fc.label})`}</title>
-                      </g>
-                    );
-                  })}
-                </g>
-              ))}
+              {layout.blocks.map(({ cable, x, y, h, side }) => {
+                const canNavigate = Boolean(
+                  cable.remote_element_id &&
+                  cable.remote_element_id !== element.id &&
+                  cable.remote_type &&
+                  HAS_DIAGRAM.includes(cable.remote_type) &&
+                  onNavigateElement,
+                );
+                const tip = canNavigate
+                  ? `Arrastra para mover · Doble clic para abrir el diagrama de ${cable.remote_name}`
+                  : `Arrastra para mover · ${cable.remote_name ?? cable.name}`;
+                return (
+                  <g key={cable.id}
+                    className={canNavigate ? 'cable-group cable-navigable' : 'cable-group'}
+                    onMouseDown={ev => startDrag(ev, { type: 'cab', id: cable.id }, x, y)}
+                    onDoubleClick={canNavigate ? ev => {
+                      ev.stopPropagation();
+                      onNavigateElement!(cable.remote_element_id!);
+                    } : undefined}>
+                    <rect x={x} y={y} width={CABLE_W} height={h} rx={6} className="cable-block">
+                      <title>{tip}</title>
+                    </rect>
+                    <text x={x + 8} y={y + 16} className="cable-title">
+                      {side === 'in' ? '⇠ ' : ''}{cable.name}{side === 'out' ? ' ⇢' : ''}
+                      <title>{tip}</title>
+                    </text>
+                    {cable.remote_name && (
+                      <text x={x + 8} y={y + 30} className={canNavigate ? 'cable-remote cable-remote-link' : 'cable-remote'}>
+                        {side === 'in' ? 'Desde: ' : 'Hacia: '}{cable.remote_name}{canNavigate ? ' ↗' : ''}
+                        <title>{tip}</title>
+                      </text>
+                    )}
+                    {cable.fibers.map((f, i) => {
+                      const fy = y + CABLE_HEAD + i * ROW + ROW / 2;
+                      const x1 = x + 8;
+                      const x2 = x + CABLE_W;
+                      const lit = flash?.fibers.includes(f.id);
+                      const fc = fiberTia(f.number, cable.fibers_per_tube ?? 12);
+                      const tc = tiaColor(f.tube);
+                      const lx1 = side === 'in' ? x1 + 10 : x;
+                      const lx2 = side === 'in' ? x2 : x2 - 18;
+                      return (
+                        <g key={f.id}>
+                          <Swatch x={side === 'in' ? x1 : x2 - 16} y={fy - 5} w={8} c={tc} />
+                          {lit && <line x1={lx1} y1={fy} x2={lx2} y2={fy} className="glow" />}
+                          <line x1={lx1} y1={fy} x2={lx2} y2={fy} stroke="#0005" strokeWidth={5.5} />
+                          <line x1={lx1} y1={fy} x2={lx2} y2={fy} stroke={fc.hex} strokeWidth={4} className="fiber-line" />
+                          {fc.stripe && <line x1={lx1} y1={fy} x2={lx2} y2={fy} stroke={fc.stripe} strokeWidth={1.6} strokeDasharray="6 5" />}
+                          <text x={side === 'in' ? x1 + 16 : x + 16} y={fy - 4} className="fiber-label">T{f.tube} · F{f.number} · {fc.name}</text>
+                          <title>{`Tubo ${f.tube} (${tc.label}) · Hilo ${f.number} (${fc.label})`}</title>
+                        </g>
+                      );
+                    })}
+                  </g>
+                );
+              })}
 
               {/* Equipos */}
               {layout.eqs.map(e => (
                 <g key={`eq-${e.id}`} className={`equipment eq-${e.kind} ${sel?.type === 'eq' && sel.id === e.id ? 'selected' : ''}`}>
                   <rect x={e.x} y={e.y} width={EQ_W} height={e.h} rx={5}
                     onMouseDown={ev => startDrag(ev, { type: 'eq', id: e.id }, e.x, e.y)}
-                    onClick={ev => { ev.stopPropagation(); setSel({ type: 'eq', id: e.id }); }} />
+                    onClick={ev => { ev.stopPropagation(); if (Date.now() < suppressClickRef.current) return; setSel({ type: 'eq', id: e.id }); }} />
                   <text x={e.x + EQ_W / 2} y={e.y + (isReceiver(e.kind) ? RX_H / 2 + 4 : 18)} textAnchor="middle" className="eq-title">
                     {e.name}
                   </text>
@@ -549,6 +755,7 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData }:
                 const isSel = sel?.type === 'conn' && sel.id === c.id;
                 return (
                   <g key={c.id} className="conn" onClick={ev => { ev.stopPropagation(); setSel({ type: 'conn', id: c.id }); }}>
+                    <title>Clic para seleccionar · Supr o Eliminar para desconectar</title>
                     <path d={path} className="conn-hit" />
                     {litConns.has(c.id) && <path d={path} className="glow" />}
                     <path d={path} stroke={isSel ? '#f97316' : '#111'} strokeWidth={isSel ? 6 : 5} fill="none"
@@ -565,7 +772,7 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData }:
                   <polygon
                     points={`${s.x},${s.y + s.h / 2} ${s.x + SPL_W},${s.y} ${s.x + SPL_W},${s.y + s.h}`}
                     onMouseDown={ev => startDrag(ev, { type: 'spl', id: s.id }, s.x, s.y)}
-                    onClick={ev => { ev.stopPropagation(); setSel({ type: 'spl', id: s.id }); }}
+                    onClick={ev => { ev.stopPropagation(); if (Date.now() < suppressClickRef.current) return; setSel({ type: 'spl', id: s.id }); }}
                   />
                   <text x={s.x + SPL_W / 2} y={s.y - 6} textAnchor="middle" className="spl-label">{s.name} (N{s.level})</text>
                   {Array.from({ length: s.ratio }, (_, i) => {

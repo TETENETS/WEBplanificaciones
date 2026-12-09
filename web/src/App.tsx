@@ -1,29 +1,55 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { MapContainer, CircleMarker, Polyline, Circle, Popup, Tooltip, useMap, useMapEvents, Marker } from 'react-leaflet';
+import {
+  MapContainer,
+  CircleMarker,
+  Polyline,
+  Circle,
+  Popup,
+  Tooltip,
+  useMap,
+  useMapEvents,
+  Marker,
+  ZoomControl,
+} from 'react-leaflet';
 import type { LatLngBoundsExpression } from 'leaflet';
 import L from 'leaflet';
-import { api, AppConfig, AutoRoute, Cable, CoverageResult, ElementType, FlashlightResult, NetElement } from './api';
+import {
+  api,
+  AppConfig,
+  AutoBudgetPath,
+  AutoBudgetResult,
+  AutoRoute,
+  Cable,
+  CoverageResult,
+  ElementType,
+  FlashlightResult,
+  NetElement,
+} from './api';
 import { HAS_DIAGRAM, STATUSES, TYPE_STYLE, elementColor, isEmptyDiagram } from './elementTypes';
 import BoxEditor from './components/BoxEditor';
 import BudgetPanel from './components/BudgetPanel';
 import ElementForm, { ElementFormValue } from './components/ElementForm';
 import BaseLayers from './components/BaseLayers';
-
-type Mode =
-  | { kind: 'select' }
-  | { kind: 'add'; type: ElementType }
-  | { kind: 'cable' }
-  | { kind: 'coverage' }
-  | { kind: 'budget' }
-  | { kind: 'poles' }
-  | { kind: 'flashlight' }
-  | { kind: 'editCable' };
+import TopToolbar, { Mode } from './components/TopToolbar';
+import UnifilarModal from './components/UnifilarModal';
+import {
+  IconBudget,
+  IconCable,
+  IconClose,
+  IconCollapse,
+  IconCoverage,
+  IconEditCable,
+  IconExpand,
+  IconFlashlight,
+  IconImport,
+} from './components/Icons';
 
 const DEFAULT_CENTER: [number, number] = [
   Number(import.meta.env.VITE_MAP_LAT ?? -34.6037),
   Number(import.meta.env.VITE_MAP_LNG ?? -58.3816),
 ];
 const SNAP_TO_POLE_M = 15;
+const ADD_KEYS: ElementType[] = ['NODO', 'CEO', 'CTO', 'POSTE', 'CAMARA', 'CLIENTE'];
 
 const vertexIcon = L.divIcon({ className: '', html: '<div class="cable-vertex"></div>', iconSize: [14, 14], iconAnchor: [7, 7] });
 const vertexActiveIcon = L.divIcon({ className: '', html: '<div class="cable-vertex active"></div>', iconSize: [16, 16], iconAnchor: [8, 8] });
@@ -67,6 +93,23 @@ function ClickHandler({ onClick }: { onClick: (lat: number, lng: number) => void
   return null;
 }
 
+function CursorTracker({ onMove }: { onMove: (pos: [number, number] | null) => void }) {
+  useMapEvents({
+    mousemove: e => onMove([e.latlng.lat, e.latlng.lng]),
+    mouseout: () => onMove(null),
+  });
+  return null;
+}
+
+function MapFocus({ target }: { target: { lat: number; lng: number; ts: number } | null }) {
+  const map = useMap();
+  useEffect(() => {
+    if (!target) return;
+    map.flyTo([target.lat, target.lng], Math.max(map.getZoom(), 17), { duration: 0.5 });
+  }, [target, map]);
+  return null;
+}
+
 function download(path: string) {
   const a = document.createElement('a');
   a.href = path;
@@ -79,10 +122,14 @@ export default function App() {
   const [elements, setElements] = useState<NetElement[]>([]);
   const [cables, setCables] = useState<Cable[]>([]);
   const [loaded, setLoaded] = useState(false);
+  const [networkVersion, setNetworkVersion] = useState(0);
   const [mode, setMode] = useState<Mode>({ kind: 'select' });
+  const [dockCollapsed, setDockCollapsed] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [openBox, setOpenBox] = useState<NetElement | null>(null);
+  const [boxHistory, setBoxHistory] = useState<NetElement[]>([]);
+  const [unifilarOpen, setUnifilarOpen] = useState(false);
   const [fiberCount, setFiberCount] = useState(12);
   const [cableName, setCableName] = useState('');
   const [autoRoute, setAutoRoute] = useState(true);
@@ -100,8 +147,19 @@ export default function App() {
   const [editCable, setEditCable] = useState<Cable | null>(null);
   const [editVertex, setEditVertex] = useState<number | null>(null);
   const [showPoles, setShowPoles] = useState(true);
+  const [cursorPos, setCursorPos] = useState<[number, number] | null>(null);
+  const [focusTarget, setFocusTarget] = useState<{ lat: number; lng: number; ts: number } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const [importType, setImportType] = useState<'POSTE' | 'CLIENTE' | 'CTO'>('POSTE');
+
+  // Presupuesto óptico automático de red
+  const [budgetPonClass, setBudgetPonClass] = useState('GPON B+');
+  const [budgetMarginDb, setBudgetMarginDb] = useState(3);
+  const [autoBudget, setAutoBudget] = useState<AutoBudgetResult | null>(null);
+  const [autoBudgetLoading, setAutoBudgetLoading] = useState(false);
+  const [autoBudgetError, setAutoBudgetError] = useState<string | null>(null);
+  const [autoBudgetRefresh, setAutoBudgetRefresh] = useState(0);
+  const [activeOltPortKey, setActiveOltPortKey] = useState<string | null>(null);
 
   const reload = useCallback(async () => {
     try {
@@ -109,15 +167,36 @@ export default function App() {
       setElements(e);
       setCables(c);
       setLoaded(true);
+      setNetworkVersion(v => v + 1);
       setError(null);
     } catch (err) {
       setError((err as Error).message);
     }
   }, []);
+
   useEffect(() => {
     reload();
     api.config().then(c => { setConfig(c); setConfigLoaded(true); }).catch(() => setConfigLoaded(true));
   }, [reload]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setAutoBudgetLoading(true);
+    api.autoBudget(budgetPonClass, budgetMarginDb)
+      .then(res => {
+        if (!cancelled) {
+          setAutoBudget(res);
+          setAutoBudgetError(null);
+        }
+      })
+      .catch(err => {
+        if (!cancelled) setAutoBudgetError((err as Error).message);
+      })
+      .finally(() => {
+        if (!cancelled) setAutoBudgetLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [networkVersion, budgetPonClass, budgetMarginDb, autoBudgetRefresh]);
 
   const elementById = useMemo(() => new Map(elements.map(e => [e.id, e])), [elements]);
   const poles = useMemo(() => elements.filter(e => e.type === 'POSTE'), [elements]);
@@ -125,18 +204,66 @@ export default function App() {
 
   const fail = (err: unknown) => setError((err as Error).message);
 
-  const switchMode = (m: Mode) => {
+  const switchMode = useCallback((m: Mode) => {
     setMode(m);
     setDraft(null);
     setRoutePreview(null);
     setNoPoles(null);
     setCoverage(null);
     setInfo(null);
-    if (m.kind !== 'flashlight') setFlash(null);
+    if (m.kind !== 'flashlight' && m.kind !== 'budget') {
+      setFlash(null);
+      setActiveOltPortKey(null);
+    }
     setGuide(null);
     setEditCable(null);
     setEditVertex(null);
-  };
+    setDockCollapsed(false);
+  }, []);
+
+  // Atajos de teclado estilo FiberQ
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (openBox || editing || unifilarOpen) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const inEditable = !!target && (
+        target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable
+      );
+      if (e.key === 'Escape') {
+        if (inEditable) return;
+        if (draft || routePreview || noPoles || editCable) {
+          setDraft(null);
+          setRoutePreview(null);
+          setNoPoles(null);
+          setEditCable(null);
+          setEditVertex(null);
+          return;
+        }
+        if (mode.kind !== 'select') switchMode({ kind: 'select' });
+        return;
+      }
+      if (inEditable) return;
+      const key = e.key.toLowerCase();
+      if (key === 'v') { switchMode({ kind: 'select' }); return; }
+      if (key === 'c') { switchMode({ kind: 'cable' }); return; }
+      if (key === 'e') { switchMode({ kind: 'editCable' }); return; }
+      if (key === 'l') { switchMode({ kind: 'flashlight' }); return; }
+      if (key === 'f') { switchMode({ kind: 'coverage' }); return; }
+      if (key === 'b') { switchMode({ kind: 'budget' }); return; }
+      if (key === 'u') { setUnifilarOpen(true); return; }
+      if (key === 'i') { switchMode({ kind: 'poles' }); return; }
+      const idx = Number(e.key) - 1;
+      if (idx >= 0 && idx < ADD_KEYS.length) {
+        switchMode({ kind: 'add', type: ADD_KEYS[idx] });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [openBox, editing, unifilarOpen, draft, routePreview, noPoles, editCable, mode.kind, switchMode]);
 
   const onCableClick = (c: Cable) => {
     if (mode.kind !== 'editCable') return;
@@ -248,8 +375,7 @@ export default function App() {
           if ((e as { code?: string }).code === 'NO_POLES') {
             const ref = (e as { data?: { reference_coordinates?: [number, number][] } }).data?.reference_coordinates;
             setNoPoles({ from, to: el, message: (e as Error).message, reference: ref ?? [[from.lng, from.lat], [el.lng, el.lat]] });
-          }
-          else throw e;
+          } else throw e;
         }
         return;
       }
@@ -322,218 +448,111 @@ export default function App() {
   };
 
   const openDiagram = (el: NetElement) => {
-    if (HAS_DIAGRAM.includes(el.type)) setOpenBox(el);
+    if (!HAS_DIAGRAM.includes(el.type)) return;
+    setBoxHistory([]);
+    setOpenBox(el);
+  };
+
+  const navigateBoxTo = (targetId: number) => {
+    const target = elementById.get(targetId);
+    if (!target || !HAS_DIAGRAM.includes(target.type)) return;
+    if (openBox && openBox.id !== target.id) {
+      setBoxHistory(h => [...h, openBox]);
+    }
+    setOpenBox(target);
+  };
+
+  const goBackBox = () => {
+    if (!boxHistory.length) return;
+    const prev = boxHistory[boxHistory.length - 1];
+    setBoxHistory(h => h.slice(0, -1));
+    setOpenBox(elementById.get(prev.id) ?? prev);
+  };
+
+  const openElementFromUnifilar = (elementId: number) => {
+    const target = elementById.get(elementId);
+    if (!target || !HAS_DIAGRAM.includes(target.type)) return;
+    setUnifilarOpen(false);
+    openDiagram(target);
   };
 
   const showFlashOnMap = (r: FlashlightResult) => {
     setOpenBox(null);
+    setBoxHistory([]);
     setMode({ kind: 'flashlight' });
+    setDockCollapsed(false);
     setFlash(r);
+  };
+
+  const inspectBudgetPath = async (path: AutoBudgetPath) => {
+    try {
+      const r = await api.flashlight('equipment', path.oltId, path.oltPort, 'down');
+      setFlash(r);
+      setActiveOltPortKey(`${path.oltId}:${path.oltPort}`);
+      if (path.lat != null && path.lng != null) {
+        setFocusTarget({ lat: path.lat, lng: path.lng, ts: Date.now() });
+      }
+    } catch (err) {
+      fail(err);
+    }
   };
 
   const elementsToDraw = showPoles ? elements : elements.filter(e => e.type !== 'POSTE');
   const statusLabel = (s: string) => STATUSES.find(x => x.value === s)?.label ?? s;
 
+  const dockMeta: Record<Exclude<Mode['kind'], 'select' | 'add'>, { title: string; icon: JSX.Element }> = {
+    cable: { title: 'Trazar cable', icon: <IconCable /> },
+    editCable: { title: 'Editar cable', icon: <IconEditCable /> },
+    flashlight: { title: 'Linterna óptica', icon: <IconFlashlight /> },
+    coverage: { title: 'Viabilidad NAP', icon: <IconCoverage /> },
+    budget: { title: 'Presupuesto óptico', icon: <IconBudget /> },
+    poles: { title: 'Importar CSV y postes', icon: <IconImport /> },
+  };
+  const showDock = mode.kind !== 'select' && mode.kind !== 'add';
+
+  const modeStatusText = (() => {
+    switch (mode.kind) {
+      case 'select': return 'Seleccionar · Clic para datos · Doble clic abre diagrama';
+      case 'add': return `Colocar ${TYPE_STYLE[mode.type].label} · Clic en el mapa`;
+      case 'cable': return `Trazar cable · ${autoRoute ? 'Automático por postes' : 'Manual'}`;
+      case 'editCable': return editCable ? `Editando ${editCable.name} (${editCable.coordinates.length} vértices)` : 'Editar cable · Clic en un cable del mapa';
+      case 'flashlight': return flash ? `Linterna · ${flash.cables.length} cables iluminados` : 'Linterna óptica · Selecciona un extremo en un diagrama';
+      case 'coverage': return `Viabilidad · Radio ${radius} m · Clic en ubicación del cliente`;
+      case 'budget': return `Presupuesto óptico (${budgetPonClass}) · Cálculo automático de red`;
+      case 'poles': return 'Importación CSV y visibilidad de postes';
+    }
+  })();
+
   return (
     <div className="app">
-      <aside className="sidebar">
-        <h1>FTTx Platform</h1>
-        <p className="muted">Documentación y diseño de redes FTTH / PON</p>
+      <TopToolbar
+        mode={mode}
+        onSwitchMode={switchMode}
+        showPoles={showPoles}
+        onTogglePoles={() => setShowPoles(s => !s)}
+        poleCount={poles.length}
+        hasFlash={!!flash}
+        autoBudget={autoBudget}
+        autoBudgetLoading={autoBudgetLoading}
+        unifilarOpen={unifilarOpen}
+        onOpenUnifilar={() => setUnifilarOpen(o => !o)}
+        onExport={fmt => download(`/api/v1/export/map.${fmt}`)}
+      />
 
-        <section>
-          <h2>Herramientas</h2>
-          <button className={mode.kind === 'select' ? 'active' : ''} onClick={() => switchMode({ kind: 'select' })}>Seleccionar</button>
-          <button className={mode.kind === 'cable' ? 'active' : ''} onClick={() => switchMode({ kind: 'cable' })}>Trazar cable</button>
-          <button className={mode.kind === 'editCable' ? 'active' : ''} onClick={() => switchMode({ kind: 'editCable' })}>Editar cable</button>
-          <button className={mode.kind === 'flashlight' ? 'active' : ''} onClick={() => switchMode({ kind: 'flashlight' })}>🔦 Linterna</button>
-          <button className={mode.kind === 'coverage' ? 'active' : ''} onClick={() => switchMode({ kind: 'coverage' })}>Viabilidad</button>
-          <button className={mode.kind === 'budget' ? 'active' : ''} onClick={() => switchMode({ kind: 'budget' })}>Presupuesto óptico</button>
-          <button className={mode.kind === 'poles' ? 'active' : ''} onClick={() => switchMode({ kind: 'poles' })}>Postes e importación CSV</button>
-        </section>
-
-        <section>
-          <h2>Agregar elemento</h2>
-          {(Object.keys(TYPE_STYLE) as ElementType[]).map(t => (
-            <button key={t} className={mode.kind === 'add' && mode.type === t ? 'active' : ''}
-              onClick={() => switchMode({ kind: 'add', type: t })}>
-              <span className="dot" style={{ background: TYPE_STYLE[t].color }} />{TYPE_STYLE[t].label}
-            </button>
-          ))}
-        </section>
-
-        <section className="mode-panel">
-          {mode.kind === 'select' && (
-            <p>Clic en un elemento para ver sus datos. <b>Doble clic</b> abre su diagrama.
-              Los elementos en <span className="grey-chip">gris</span> tienen el diagrama lógico vacío.</p>
-          )}
-          {mode.kind === 'add' && (
-            <p>Haz clic en el mapa para ubicar el elemento.{HAS_DIAGRAM.includes(mode.type) && ' Se abrirá su diagrama lógico para rellenarlo; mientras esté vacío se verá en gris.'}
-              {mode.type !== 'POSTE' && ` Si haces clic a menos de ${SNAP_TO_POLE_M} m de un poste, se ubica sobre el poste.`}</p>
-          )}
-          {mode.kind === 'cable' && (
-            <>
-              <label>Nombre (opcional)<input value={cableName} onChange={e => setCableName(e.target.value)} /></label>
-              <label>Cantidad de hilos
-                <select value={fiberCount} onChange={e => setFiberCount(Number(e.target.value))}>
-                  {[1, 2, 4, 6, 12, 24, 36, 48, 72, 96, 144].map(n => <option key={n} value={n}>{n} FO</option>)}
-                </select>
-              </label>
-              <label className="check">
-                <input type="checkbox" checked={autoRoute} onChange={e => { setAutoRoute(e.target.checked); setDraft(null); setRoutePreview(null); }} />
-                Trazado automático por postes
-              </label>
-              {autoRoute && (
-                <label>Vano máximo entre postes (m)
-                  <input type="number" min={5} value={maxSpan} onChange={e => setMaxSpan(Number(e.target.value))} />
-                </label>
-              )}
-              {autoRoute && (
-                <label>Avisar si la ruta por postes supera la ruta por calles (×)
-                  <input type="number" min={1} step={0.1} value={detourLimit} onChange={e => setDetourLimit(Number(e.target.value))} />
-                </label>
-              )}
-              {noPoles ? (
-                <div className="result warn">
-                  ⚠ {noPoles.message}
-                  <div className="row">
-                    <button className="primary" onClick={() => traceByHand(noPoles.from)}>Trazar a mano</button>
-                    <button onClick={() => addPolesInstead(noPoles.from, noPoles.to, noPoles.reference)}>Agregar postes</button>
-                    <button onClick={() => setNoPoles(null)}>Cancelar</button>
-                  </div>
-                </div>
-              ) : routePreview && routePreview.route.detour_ratio > detourLimit ? (
-                <div className="result warn">
-                  ⚠ La ruta por postes ({routePreview.from.name} → {routePreview.to.name}) mide
-                  <b> {Math.round(routePreview.route.length_m)} m</b>, {routePreview.route.detour_ratio}×
-                  {routePreview.route.reference === 'calles' ? ' la ruta más corta por calles' : ' la distancia en línea recta'}
-                  ({Math.round(routePreview.route.reference_m)} m, guía punteada). Los postes registrados podrían estar
-                  rodeando una calle más directa.
-                  <div className="row">
-                    <button className="primary" onClick={confirmRoute}>Trazar por postes</button>
-                    <button onClick={() => addPolesInstead(routePreview.from, routePreview.to, routePreview.route.reference_coordinates)}>Cancelar y agregar postes</button>
-                    <button onClick={() => traceByHand(routePreview.from)}>Trazar a mano</button>
-                  </div>
-                </div>
-              ) : routePreview ? (
-                <div className="result ok">
-                  Ruta por <b>{routePreview.route.poles.length} postes</b>, {Math.round(routePreview.route.length_m)} m
-                  ({routePreview.from.name} → {routePreview.to.name}).
-                  <div className="row">
-                    <button className="primary" onClick={confirmRoute}>Crear cable</button>
-                    <button onClick={() => setRoutePreview(null)}>Cancelar</button>
-                  </div>
-                </div>
-              ) : (
-                <p>{draft
-                  ? autoRoute
-                    ? `Origen: ${draft.from.name}. Haz clic en el elemento de destino.`
-                    : `Origen: ${draft.from.name}. Haz clic en el mapa para agregar vértices y en el elemento destino para terminar.`
-                  : 'Haz clic en el elemento de origen.'}
-                  {autoRoute && ' El sistema busca la ruta más corta por postes; si no hay postes, te pedirá trazarlo a mano.'}</p>
-              )}
-              {draft && <button onClick={() => setDraft(null)}>Cancelar trazado</button>}
-            </>
-          )}
-          {mode.kind === 'flashlight' && (
-            flash ? (
-              <div className="flash-panel">
-                <p><b>{flash.direction === 'down' ? 'Hacia los clientes' : 'Hacia el nodo'}</b> ·
-                  {' '}{flash.cables.length} cables iluminados</p>
-                <ol>
-                  {flash.keyPoints.map((k, i) => (
-                    <li key={i} className={`kp kp-${k.type}`}>
-                      {k.type === 'splitter' && <>Splitter <b>{k.name}</b> 1:{k.ratio}</>}
-                      {k.type === 'receptor' && <>Receptor <b>{k.name}</b></>}
-                      {k.type === 'olt' && <>OLT <b>{k.name}</b> puerto {k.port}</>}
-                      <span className="muted"> · {k.element}</span>
-                      {k.power != null && <span className="pw">{k.power} dBm</span>}
-                    </li>
-                  ))}
-                </ol>
-                {!flash.keyPoints.length && <p className="muted">La luz no llega a ningún splitter ni receptor.</p>}
-                <button onClick={() => setFlash(null)}>Apagar linterna</button>
-              </div>
-            ) : (
-              <p>Abre el diagrama de un nodo o caja (doble clic), activa <b>🔦 Linterna</b> y haz clic en un puerto de OLT,
-                un hilo o un puerto de splitter. Se iluminará todo el recorrido de la luz, con paradas en los splitters
-                y en los equipos receptores (ONU, router, transceptor).</p>
-            )
-          )}
-          {mode.kind === 'coverage' && (
-            <>
-              <label>Radio de búsqueda (m)<input type="number" value={radius} onChange={e => setRadius(Number(e.target.value))} /></label>
-              <p>Haz clic en la dirección del cliente.</p>
-              {coverage && (
-                <div className={`result ${coverage.result.viable ? 'ok' : 'bad'}`}>
-                  {coverage.result.viable
-                    ? <>✔ Viable: <b>{coverage.result.best!.name}</b> a {coverage.result.best!.distance_m} m ({coverage.result.best!.free} puertos libres)</>
-                    : <>✘ Sin cobertura con puertos libres en {coverage.result.radius} m</>}
-                  <ul>{coverage.result.candidates.map(c => (
-                    <li key={c.id}>{c.name}: {c.distance_m} m · {c.used}/{c.capacity} usados</li>
-                  ))}</ul>
-                </div>
-              )}
-            </>
-          )}
-          {mode.kind === 'editCable' && (
-            <>
-              <p>Haz clic en un cable para editarlo. Arrastra los <b>puntos naranjas</b> para moverlos y haz clic en los <b>puntos blancos</b> entre vértices para añadir uno nuevo.</p>
-              {editCable ? (
-                <div className="result ok">
-                  <b>{editCable.name}</b> · {editCable.coordinates.length} vértices
-                  <div className="row">
-                    <button className="primary" onClick={saveCableEdit}>Guardar</button>
-                    <button disabled={editVertex == null} onClick={removeVertex}>Quitar vértice</button>
-                    <button onClick={() => { setEditCable(null); setEditVertex(null); }}>Cancelar</button>
-                  </div>
-                </div>
-              ) : (
-                <p className="muted">Ningún cable seleccionado.</p>
-              )}
-            </>
-          )}
-          {mode.kind === 'budget' && <BudgetPanel />}
-          {mode.kind === 'poles' && (
-            <>
-              <label>Importar desde CSV
-                <select value={importType} onChange={e => setImportType(e.target.value as typeof importType)}>
-                  <option value="POSTE">Postes</option>
-                  <option value="CLIENTE">Clientes</option>
-                  <option value="CTO">Cajas NAP</option>
-                </select>
-              </label>
-              <p>Columnas: <code>nombre</code> y <code>lat</code> / <code>lng</code>, o una columna <code>ubicacion</code>
-                (también <code>coordenadas</code>, <code>link</code>). Las coordenadas pueden ser decimales, un
-                <b> enlace de Google Maps</b> o <b>grados/minutos/segundos</b>. Separador <code>;</code> (o <code>,</code> con
-                los enlaces entre comillas). Las demás columnas se guardan como datos del elemento.</p>
-              <pre className="sample">nombre;ubicacion;material{'\n'}P-001;10.4806, -66.9036;concreto{'\n'}P-002;https://maps.google.com/?q=10.481,-66.903;madera{'\n'}P-003;10°28'52"N 66°54'10"W;concreto</pre>
-              <input ref={fileRef} type="file" accept=".csv,text/csv,text/plain" onChange={e => e.target.files?.[0] && importCsv(e.target.files[0])} />
-              <label className="check">
-                <input type="checkbox" checked={showPoles} onChange={e => setShowPoles(e.target.checked)} /> Mostrar postes ({poles.length})
-              </label>
-            </>
-          )}
-        </section>
-
-        <section>
-          <h2>Exportar mapa</h2>
-          <div className="row">
-            <button onClick={() => download('/api/v1/export/map.kmz')}>KMZ</button>
-            <button onClick={() => download('/api/v1/export/map.kml')}>KML</button>
-          </div>
-        </section>
-
-        {info && <div className="info" onClick={() => setInfo(null)}>{info}</div>}
-        {error && <div className="error" onClick={() => setError(null)}>{error}</div>}
-        <footer className="muted">{elements.length - poles.length} elementos · {poles.length} postes · {cables.length} cables</footer>
-      </aside>
-
-      <main className={`map mode-${mode.kind}`}>
-        <MapContainer center={config.mapCenter ?? DEFAULT_CENTER} zoom={15} doubleClickZoom={false}
-          style={{ height: '100%', width: '100%' }}>
+      <main className={`map-stage mode-${mode.kind}`}>
+        <MapContainer
+          zoomControl={false}
+          center={config.mapCenter ?? DEFAULT_CENTER}
+          zoom={15}
+          doubleClickZoom={false}
+          style={{ height: '100%', width: '100%' }}
+        >
+          <ZoomControl position="bottomright" />
           <BaseLayers googleKey={config.googleMapsKey} onFallback={setInfo} />
           <FitToData elements={elements} mapCenter={config.mapCenter} loaded={loaded} configLoaded={configLoaded} />
           <ClickHandler onClick={onMapClick} />
+          <CursorTracker onMove={setCursorPos} />
+          <MapFocus target={focusTarget} />
 
           {/* halo de linterna debajo de los cables */}
           {cables.filter(c => litCables.has(c.id)).map(c => (
@@ -555,8 +574,10 @@ export default function App() {
                   <b>{c.name}</b><br />{c.fiber_count} hilos · {Math.round(c.length_m)} m<br />
                   {elementById.get(c.from_element_id ?? -1)?.name} → {elementById.get(c.to_element_id ?? -1)?.name}<br />
                   {Array.isArray(c.properties?.postes) && <>Postes: {(c.properties.postes as string[]).join(', ')}<br /></>}
-                  <button onClick={() => { void api.pointsToPoles(c.id).then(r => { setInfo(`Postes creados: ${r.created}`); reload(); }).catch(fail); }}>Crear postes desde puntos</button>
-                  <button className="danger" onClick={() => remove(() => api.deleteCable(c.id))}>Eliminar cable</button>
+                  <div className="popup-actions">
+                    <button onClick={() => { void api.pointsToPoles(c.id).then(r => { setInfo(`Postes creados: ${r.created}`); reload(); }).catch(fail); }}>Crear postes desde puntos</button>
+                    <button className="danger" onClick={() => remove(() => api.deleteCable(c.id))}>Eliminar cable</button>
+                  </div>
                 </Popup>
               )}
             </Polyline>
@@ -654,11 +675,273 @@ export default function App() {
             </>
           )}
         </MapContainer>
+
+        {/* Píldora flotante para colocación rápida de elementos */}
+        {mode.kind === 'add' && (
+          <div className="mode-pill" role="status">
+            <span className="dot" style={{ background: TYPE_STYLE[mode.type].color }} />
+            <span className="mode-pill-text">
+              <b>{TYPE_STYLE[mode.type].label}</b> · Clic en el mapa para ubicar
+              {mode.type !== 'POSTE' && ` (≤ ${SNAP_TO_POLE_M} m ajusta a poste)`}
+              {HAS_DIAGRAM.includes(mode.type) && ' · Abre diagrama'}
+            </span>
+            <button type="button" className="mode-pill-done" onClick={() => switchMode({ kind: 'select' })}>
+              Listo (Esc)
+            </button>
+          </div>
+        )}
+
+        {/* Panel contextual flotante (solo visible cuando la herramienta activa lo requiere) */}
+        {showDock && (
+          <aside className={`tool-dock ${mode.kind === 'budget' ? 'tool-dock-wide' : ''} ${dockCollapsed ? 'collapsed' : ''}`}>
+            <div className="tool-dock-head">
+              <div className="tool-dock-title">
+                {dockMeta[mode.kind].icon}
+                <span>{dockMeta[mode.kind].title}</span>
+              </div>
+              <div className="tool-dock-actions">
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title={dockCollapsed ? 'Expandir panel' : 'Contraer panel'}
+                  aria-label={dockCollapsed ? 'Expandir panel' : 'Contraer panel'}
+                  onClick={() => setDockCollapsed(c => !c)}
+                >
+                  {dockCollapsed ? <IconExpand /> : <IconCollapse />}
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="Cerrar herramienta (Esc)"
+                  aria-label="Cerrar herramienta"
+                  onClick={() => switchMode({ kind: 'select' })}
+                >
+                  <IconClose />
+                </button>
+              </div>
+            </div>
+
+            {!dockCollapsed && (
+              <div className="tool-dock-body">
+                {mode.kind === 'cable' && (
+                  <>
+                    <div className="budget-grid">
+                      <label>Nombre (opcional)<input value={cableName} onChange={e => setCableName(e.target.value)} /></label>
+                      <label>Cantidad de hilos
+                        <select value={fiberCount} onChange={e => setFiberCount(Number(e.target.value))}>
+                          {[1, 2, 4, 6, 12, 24, 36, 48, 72, 96, 144].map(n => <option key={n} value={n}>{n} FO</option>)}
+                        </select>
+                      </label>
+                    </div>
+                    <label className="check">
+                      <input type="checkbox" checked={autoRoute} onChange={e => { setAutoRoute(e.target.checked); setDraft(null); setRoutePreview(null); }} />
+                      Trazado automático por postes
+                    </label>
+                    {autoRoute && (
+                      <div className="budget-grid">
+                        <label>Vano máx. (m)
+                          <input type="number" min={5} value={maxSpan} onChange={e => setMaxSpan(Number(e.target.value))} />
+                        </label>
+                        <label>Límite rodeo (×)
+                          <input type="number" min={1} step={0.1} value={detourLimit} onChange={e => setDetourLimit(Number(e.target.value))} />
+                        </label>
+                      </div>
+                    )}
+                    {noPoles ? (
+                      <div className="result warn">
+                        ⚠ {noPoles.message}
+                        <div className="row">
+                          <button className="primary" onClick={() => traceByHand(noPoles.from)}>Trazar a mano</button>
+                          <button onClick={() => addPolesInstead(noPoles.from, noPoles.to, noPoles.reference)}>Agregar postes</button>
+                          <button onClick={() => setNoPoles(null)}>Cancelar</button>
+                        </div>
+                      </div>
+                    ) : routePreview && routePreview.route.detour_ratio > detourLimit ? (
+                      <div className="result warn">
+                        ⚠ La ruta por postes ({routePreview.from.name} → {routePreview.to.name}) mide
+                        <b> {Math.round(routePreview.route.length_m)} m</b>, {routePreview.route.detour_ratio}×
+                        {routePreview.route.reference === 'calles' ? ' la ruta más corta por calles' : ' la distancia en línea recta'}
+                        ({Math.round(routePreview.route.reference_m)} m, guía punteada). Los postes registrados podrían estar
+                        rodeando una calle más directa.
+                        <div className="row">
+                          <button className="primary" onClick={confirmRoute}>Trazar por postes</button>
+                          <button onClick={() => addPolesInstead(routePreview.from, routePreview.to, routePreview.route.reference_coordinates)}>Cancelar y agregar postes</button>
+                          <button onClick={() => traceByHand(routePreview.from)}>Trazar a mano</button>
+                        </div>
+                      </div>
+                    ) : routePreview ? (
+                      <div className="result ok">
+                        Ruta por <b>{routePreview.route.poles.length} postes</b>, {Math.round(routePreview.route.length_m)} m
+                        ({routePreview.from.name} → {routePreview.to.name}).
+                        <div className="row">
+                          <button className="primary" onClick={confirmRoute}>Crear cable</button>
+                          <button onClick={() => setRoutePreview(null)}>Cancelar</button>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="muted">{draft
+                        ? autoRoute
+                          ? `Origen: ${draft.from.name}. Haz clic en el elemento de destino.`
+                          : `Origen: ${draft.from.name}. Haz clic en el mapa para agregar vértices y en el elemento destino para terminar.`
+                        : 'Haz clic en el elemento de origen.'}
+                        {autoRoute && ' El sistema busca la ruta más corta por postes.'}</p>
+                    )}
+                    {draft && <button onClick={() => setDraft(null)}>Cancelar trazado</button>}
+                  </>
+                )}
+
+                {mode.kind === 'flashlight' && (
+                  flash ? (
+                    <div className="flash-panel">
+                      <p><b>{flash.direction === 'down' ? 'Hacia los clientes' : 'Hacia el nodo'}</b> ·
+                        {' '}{flash.cables.length} cables iluminados</p>
+                      <ol>
+                        {flash.keyPoints.map((k, i) => (
+                          <li key={i} className={`kp kp-${k.type}`}>
+                            {k.type === 'splitter' && <>Splitter <b>{k.name}</b> 1:{k.ratio}</>}
+                            {k.type === 'receptor' && <>Receptor <b>{k.name}</b></>}
+                            {k.type === 'olt' && <>OLT <b>{k.name}</b> puerto {k.port}</>}
+                            <span className="muted"> · {k.element}</span>
+                            {k.power != null && <span className="pw">{k.power} dBm</span>}
+                          </li>
+                        ))}
+                      </ol>
+                      {!flash.keyPoints.length && <p className="muted">La luz no llega a ningún splitter ni receptor.</p>}
+                      <button onClick={() => setFlash(null)}>Apagar linterna</button>
+                    </div>
+                  ) : (
+                    <p className="muted">Abre el diagrama de un nodo o caja (doble clic), activa <b>Linterna</b> y haz clic en un puerto de OLT,
+                      un hilo o un puerto de splitter para iluminar todo el recorrido de la luz y sus pérdidas.</p>
+                  )
+                )}
+
+                {mode.kind === 'coverage' && (
+                  <>
+                    <label>Radio de búsqueda (m)<input type="number" value={radius} onChange={e => setRadius(Number(e.target.value))} /></label>
+                    <p className="muted">Haz clic en el mapa sobre la dirección del cliente.</p>
+                    {coverage && (
+                      <div className={`result ${coverage.result.viable ? 'ok' : 'bad'}`}>
+                        {coverage.result.viable
+                          ? <>✔ Viable: <b>{coverage.result.best!.name}</b> a {coverage.result.best!.distance_m} m ({coverage.result.best!.free} puertos libres)</>
+                          : <>✘ Sin cobertura con puertos libres en {coverage.result.radius} m</>}
+                        <ul>{coverage.result.candidates.map(c => (
+                          <li key={c.id}>{c.name}: {c.distance_m} m · {c.used}/{c.capacity} usados</li>
+                        ))}</ul>
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {mode.kind === 'editCable' && (
+                  <>
+                    <p className="muted">Haz clic en un cable para editarlo. Arrastra los <b>puntos naranjas</b> para moverlos y haz clic en los <b>puntos blancos</b> para insertar vértices.</p>
+                    {editCable ? (
+                      <div className="result ok">
+                        <b>{editCable.name}</b> · {editCable.coordinates.length} vértices
+                        <div className="row">
+                          <button className="primary" onClick={saveCableEdit}>Guardar</button>
+                          <button disabled={editVertex == null} onClick={removeVertex}>Quitar vértice</button>
+                          <button onClick={() => { setEditCable(null); setEditVertex(null); }}>Cancelar</button>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="muted">Ningún cable seleccionado.</p>
+                    )}
+                  </>
+                )}
+
+                {mode.kind === 'budget' && (
+                  <BudgetPanel
+                    autoBudget={autoBudget}
+                    autoLoading={autoBudgetLoading}
+                    autoError={autoBudgetError}
+                    ponClass={budgetPonClass}
+                    marginDb={budgetMarginDb}
+                    onPonClassChange={setBudgetPonClass}
+                    onMarginChange={setBudgetMarginDb}
+                    onRefreshAuto={() => setAutoBudgetRefresh(n => n + 1)}
+                    onInspectPath={inspectBudgetPath}
+                    activeOltPortKey={activeOltPortKey}
+                  />
+                )}
+
+                {mode.kind === 'poles' && (
+                  <>
+                    <label>Importar desde CSV
+                      <select value={importType} onChange={e => setImportType(e.target.value as typeof importType)}>
+                        <option value="POSTE">Postes</option>
+                        <option value="CLIENTE">Clientes</option>
+                        <option value="CTO">Cajas NAP</option>
+                      </select>
+                    </label>
+                    <p className="muted">Columnas: <code>nombre</code> y <code>lat</code> / <code>lng</code>, o <code>ubicacion</code>
+                      (decimales, <b>enlace Google Maps</b> o <b>DMS</b>). Separador <code>;</code>.</p>
+                    <pre className="sample">nombre;ubicacion;material{'\n'}P-001;10.4806, -66.9036;concreto{'\n'}P-002;https://maps.google.com/?q=10.481,-66.903;madera{'\n'}P-003;10°28'52"N 66°54'10"W;concreto</pre>
+                    <input ref={fileRef} type="file" accept=".csv,text/csv,text/plain" onChange={e => e.target.files?.[0] && importCsv(e.target.files[0])} />
+                    <label className="check">
+                      <input type="checkbox" checked={showPoles} onChange={e => setShowPoles(e.target.checked)} /> Mostrar postes ({poles.length})
+                    </label>
+                  </>
+                )}
+              </div>
+            )}
+          </aside>
+        )}
+
+        {/* Notificaciones flotantes */}
+        {(info || error) && (
+          <div className="toast-stack">
+            {info && (
+              <div className="info toast" onClick={() => setInfo(null)}>
+                <span>{info}</span>
+                <button type="button" className="toast-close" aria-label="Cerrar aviso"><IconClose /></button>
+              </div>
+            )}
+            {error && (
+              <div className="error toast" onClick={() => setError(null)}>
+                <span>{error}</span>
+                <button type="button" className="toast-close" aria-label="Cerrar error"><IconClose /></button>
+              </div>
+            )}
+          </div>
+        )}
       </main>
 
+      <footer className="status-bar">
+        <span className="status-mode">{modeStatusText}</span>
+        <div className="status-right">
+          <span className="status-coords" title="Coordenadas del cursor">
+            {cursorPos ? `${cursorPos[0].toFixed(5)}, ${cursorPos[1].toFixed(5)}` : '—'}
+          </span>
+          <span className="status-counts">
+            {elements.length - poles.length} elementos · {poles.length} postes · {cables.length} cables
+          </span>
+          <span className="status-legend">
+            <span className="legend-dot empty" />Vacío
+            <span className="legend-dot planned" />Proyecto
+          </span>
+        </div>
+      </footer>
+
       {openBox && (
-        <BoxEditor element={openBox} onClose={() => { setOpenBox(null); reload(); }} onShowOnMap={showFlashOnMap}
-          onEditData={() => setEditing(elements.find(e => e.id === openBox.id) ?? openBox)} />
+        <BoxEditor
+          element={openBox}
+          onClose={() => { setOpenBox(null); setBoxHistory([]); void reload(); }}
+          onShowOnMap={showFlashOnMap}
+          onEditData={() => setEditing(elements.find(e => e.id === openBox.id) ?? openBox)}
+          onNavigateElement={navigateBoxTo}
+          backLabel={boxHistory.length ? boxHistory[boxHistory.length - 1].name : null}
+          onGoBack={goBackBox}
+        />
+      )}
+
+      {unifilarOpen && (
+        <UnifilarModal
+          ponClass={budgetPonClass}
+          marginDb={budgetMarginDb}
+          onClose={() => setUnifilarOpen(false)}
+          onOpenElement={openElementFromUnifilar}
+        />
       )}
 
       {editing && (
