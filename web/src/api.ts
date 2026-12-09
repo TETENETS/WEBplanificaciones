@@ -122,7 +122,27 @@ export interface AutoRoute {
   poles: { id: number; name: string }[];
 }
 
-export interface AppConfig { googleMapsKey: string | null; mapCenter: [number, number] | null }
+export type CoverageMode = 'streets' | 'poles' | 'straight';
+
+export interface GeoMultiPolygon {
+  type: 'MultiPolygon';
+  coordinates: [number, number][][][];
+}
+
+export interface ProjectSettings {
+  maxDropDistanceM: number;
+  dropMarginM: number;
+  streetCorridorWidthM: number;
+  coverageMode: CoverageMode;
+  poleMaxSpanM: number;
+  osrmConfigured?: boolean;
+}
+
+export interface AppConfig {
+  googleMapsKey: string | null;
+  mapCenter: [number, number] | null;
+  osrmConfigured?: boolean;
+}
 
 const BASE = '/api/v1';
 
@@ -141,8 +161,31 @@ async function req<T>(method: string, path: string, body?: unknown): Promise<T> 
 
 interface FC<P> { features: { geometry: { coordinates: any }; properties: P }[] }
 
+export interface CoverageQueryOpts {
+  radius?: number;
+  margin?: number;
+  corridor?: number;
+  mode?: CoverageMode;
+  poleMaxSpan?: number;
+  includePolygon?: boolean;
+}
+
+function covQs(opts: CoverageQueryOpts = {}) {
+  const p = new URLSearchParams();
+  if (opts.radius !== undefined) p.set('radius', String(opts.radius));
+  if (opts.margin !== undefined) p.set('margin', String(opts.margin));
+  if (opts.corridor !== undefined) p.set('corridor', String(opts.corridor));
+  if (opts.mode !== undefined) p.set('mode', opts.mode);
+  if (opts.poleMaxSpan !== undefined) p.set('poleMaxSpan', String(opts.poleMaxSpan));
+  if (opts.includePolygon !== undefined) p.set('includePolygon', String(opts.includePolygon));
+  const s = p.toString();
+  return s ? `?${s}` : '';
+}
+
 export const api = {
   config: () => req<AppConfig>('GET', '/config'),
+  settings: () => req<ProjectSettings>('GET', '/settings'),
+  updateSettings: (p: Partial<Omit<ProjectSettings, 'osrmConfigured'>>) => req<ProjectSettings>('PATCH', '/settings', p),
 
   async elements(): Promise<NetElement[]> {
     const fc = await req<FC<NetElement>>('GET', '/elements');
@@ -187,8 +230,15 @@ export const api = {
 
   flashlight: (kind: EndKind, id: number, port: number, direction: 'down' | 'up') =>
     req<FlashlightResult>('GET', `/flashlight?kind=${kind}&id=${id}&port=${port}&direction=${direction}`),
-  coverage: (lat: number, lng: number, radius: number) =>
-    req<CoverageResult>('GET', `/coverage?lat=${lat}&lng=${lng}&radius=${radius}`),
+  coverage: (lat: number, lng: number, opts: CoverageQueryOpts | number = {}) => {
+    const o = typeof opts === 'number' ? { radius: opts } : opts;
+    const qs = covQs(o);
+    return req<CoverageResult>('GET', `/coverage?lat=${lat}&lng=${lng}${qs ? `&${qs.slice(1)}` : ''}`);
+  },
+  elementCoverage: (id: number, opts: CoverageQueryOpts = {}) =>
+    req<NapCoverageArea>('GET', `/elements/${id}/coverage${covQs(opts)}`),
+  allNapsCoverage: (opts: CoverageQueryOpts = {}) =>
+    req<AllNapsCoverageResult>('GET', `/coverage/naps${covQs(opts)}`),
   budget: (p: BudgetInput) => req<BudgetResult>('POST', '/budget', p),
   autoBudget: (ponClass = 'GPON B+', marginDb = 3) =>
     req<AutoBudgetResult>('GET', `/budget/auto?ponClass=${encodeURIComponent(ponClass)}&marginDb=${encodeURIComponent(marginDb)}`),
@@ -197,9 +247,84 @@ export const api = {
 };
 
 export interface CoverageNap {
-  id: number; name: string; lat: number; lng: number; distance_m: number; capacity: number; used: number; free: number;
+  id: number;
+  name: string;
+  status?: string;
+  lat: number;
+  lng: number;
+  capacity: number;
+  used: number;
+  free: number;
+  straight_m: number;
+  street_m: number | null;
+  drop_margin_m: number;
+  distance_m: number | null;
+  reachable: boolean;
+  viable: boolean;
+  detour_ratio: number;
+  reason: string | null;
+  route_coordinates?: [number, number][] | null;
 }
-export interface CoverageResult { viable: boolean; best: CoverageNap | null; candidates: CoverageNap[]; radius: number }
+
+export interface CoverageResult {
+  viable: boolean;
+  best: CoverageNap | null;
+  candidates: CoverageNap[];
+  radius: number;
+  dropMarginM: number;
+  effectiveStreetM: number;
+  streetCorridorWidthM: number;
+  modeRequested: CoverageMode;
+  methodUsed: 'osrm' | 'poles' | 'straight';
+  fallbackReason: string | null;
+  polygon: GeoMultiPolygon | null;
+}
+
+export interface NapCoverageArea {
+  element: {
+    id: number;
+    type: ElementType;
+    name: string;
+    status: string;
+    lat: number;
+    lng: number;
+    capacity: number;
+    used: number;
+    free: number;
+  };
+  radius: number;
+  dropMarginM: number;
+  effectiveStreetM: number;
+  streetCorridorWidthM: number;
+  modeRequested: CoverageMode;
+  methodUsed: 'osrm' | 'poles' | 'straight';
+  fallbackReason: string | null;
+  polygon: GeoMultiPolygon | null;
+}
+
+export interface AllNapsCoverageResult {
+  count: number;
+  truncated: boolean;
+  radius: number;
+  dropMarginM: number;
+  effectiveStreetM: number;
+  streetCorridorWidthM: number;
+  modeRequested: CoverageMode;
+  methodUsed: 'osrm' | 'poles' | 'straight';
+  fallbackReason: string | null;
+  naps: {
+    id: number;
+    name: string;
+    status: string;
+    lat: number;
+    lng: number;
+    capacity: number;
+    used: number;
+    free: number;
+    methodUsed: 'osrm' | 'poles' | 'straight';
+    polygon: GeoMultiPolygon | null;
+  }[];
+}
 
 export interface BudgetInput {
   lengthKm: number; attenuationDbKm?: number; fusions?: number; connectors?: number;

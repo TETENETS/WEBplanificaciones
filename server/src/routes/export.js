@@ -103,6 +103,7 @@ export default async function exportRoutes(app) {
   // Configuración pública para el frontend (claves de mapas, etc.)
   app.get('/config', async () => ({
     googleMapsKey: process.env.GOOGLE_MAPS_API_KEY || null,
-    mapCenter: process.env.MAP_CENTER ? process.env.MAP_CENTER.split(",").map(Number) : null,
+    mapCenter: process.env.MAP_CENTER ? process.env.MAP_CENTER.split(',').map(Number) : null,
+    osrmConfigured: Boolean(process.env.OSRM_URL),
   }));
 }

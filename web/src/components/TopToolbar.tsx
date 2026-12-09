@@ -15,6 +15,7 @@ import {
   IconFlashlight,
   IconHelp,
   IconImport,
+  IconNapArea,
   IconPolesToggle,
   IconSelect,
   IconUnifilar,
@@ -45,6 +46,10 @@ interface TopToolbarProps {
   showPoles: boolean;
   onTogglePoles: () => void;
   poleCount: number;
+  showAllNapCoverage: boolean;
+  napCoverageLoading?: boolean;
+  napCount: number;
+  onToggleAllNapCoverage: () => void;
   hasFlash: boolean;
   autoBudget: AutoBudgetResult | null;
   autoBudgetLoading: boolean;
@@ -60,6 +65,10 @@ export default function TopToolbar({
   showPoles,
   onTogglePoles,
   poleCount,
+  showAllNapCoverage,
+  napCoverageLoading,
+  napCount,
+  onToggleAllNapCoverage,
   hasFlash,
   autoBudget,
   autoBudgetLoading,
@@ -247,6 +256,18 @@ export default function TopToolbar({
           >
             <IconPolesToggle />
             <span className="tb-count">{poleCount}</span>
+          </button>
+          <button
+            id="tb-toggle-nap-cov"
+            type="button"
+            className={`tb-btn ${showAllNapCoverage ? 'toggled' : ''}`}
+            title={`Mostrar área de cobertura por calles de todas las NAPs (${napCount})`}
+            aria-pressed={showAllNapCoverage}
+            onClick={onToggleAllNapCoverage}
+          >
+            <IconNapArea />
+            <span className="tb-label">{napCoverageLoading ? 'Calculando…' : 'Cobertura'}</span>
+            {!napCoverageLoading && <span className="tb-count">{napCount}</span>}
           </button>
           <button
             id="tb-import-csv"

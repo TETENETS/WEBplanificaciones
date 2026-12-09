@@ -1,8 +1,94 @@
 import { query } from '../db.js';
 import { linkBudget, PON_CLASSES, SPLITTER_LOSS_DB } from '../budget.js';
 import { loadNetwork, autoNetworkBudget, buildUnifilar } from '../light.js';
+import {
+  clearCoverageCache,
+  computePointCoverageArea,
+  DEFAULT_PROJECT_SETTINGS,
+  evaluateViability,
+  normalizeProjectSettings,
+} from '../coverage.js';
+
+async function loadProjectSettings() {
+  try {
+    const { rows } = await query(`SELECT value FROM project_settings WHERE key = 'project'`);
+    return normalizeProjectSettings(rows[0]?.value || DEFAULT_PROJECT_SETTINGS);
+  } catch {
+    return { ...DEFAULT_PROJECT_SETTINGS };
+  }
+}
+
+function mergeCoverageQuery(baseSettings, q = {}) {
+  return normalizeProjectSettings({
+    maxDropDistanceM: q.radius !== undefined ? q.radius : baseSettings.maxDropDistanceM,
+    dropMarginM: q.margin !== undefined ? q.margin : baseSettings.dropMarginM,
+    streetCorridorWidthM: q.corridor !== undefined ? q.corridor : baseSettings.streetCorridorWidthM,
+    coverageMode: q.mode !== undefined ? q.mode : baseSettings.coverageMode,
+    poleMaxSpanM: q.poleMaxSpan !== undefined ? q.poleMaxSpan : baseSettings.poleMaxSpanM,
+  });
+}
+
+const CTO_CAPACITY_SQL = `
+  COALESCE((SELECT SUM(s.ratio) FROM splitters s WHERE s.element_id = e.id
+             AND s.allows_client = true
+             AND s.level = (SELECT MAX(level) FROM splitters WHERE element_id = e.id AND allows_client = true)), 0)::int AS capacity,
+  GREATEST(
+    (SELECT COUNT(*) FROM clients c WHERE c.element_id = e.id),
+    (SELECT COUNT(DISTINCT CASE WHEN cn.a_kind = 'splitter_out' THEN cn.a_id || ':' || cn.a_port ELSE cn.b_id || ':' || cn.b_port END)
+       FROM connections cn
+       JOIN splitters sp ON sp.id = CASE WHEN cn.a_kind = 'splitter_out' THEN cn.a_id ELSE cn.b_id END
+      WHERE cn.element_id = e.id AND sp.allows_client = true
+        AND (cn.a_kind = 'splitter_out' OR cn.b_kind = 'splitter_out'))
+  )::int AS used
+`;
+
+async function mapPool(items, concurrency, worker) {
+  const out = new Array(items.length);
+  let next = 0;
+  const run = async () => {
+    for (;;) {
+      const idx = next++;
+      if (idx >= items.length) break;
+      out[idx] = await worker(items[idx], idx);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, run));
+  return out;
+}
 
 export default async function analysisRoutes(app) {
+  // Configuración estándar de cobertura / viabilidad del proyecto
+  app.get('/settings', async () => {
+    const settings = await loadProjectSettings();
+    return { ...settings, osrmConfigured: Boolean(process.env.OSRM_URL) };
+  });
+
+  app.patch('/settings', {
+    schema: {
+      body: {
+        type: 'object',
+        properties: {
+          maxDropDistanceM: { type: 'number', minimum: 20, maximum: 2000 },
+          dropMarginM: { type: 'number', minimum: 0, maximum: 200 },
+          streetCorridorWidthM: { type: 'number', minimum: 5, maximum: 60 },
+          coverageMode: { type: 'string', enum: ['streets', 'poles', 'straight'] },
+          poleMaxSpanM: { type: 'number', minimum: 10, maximum: 500 },
+        },
+      },
+    },
+  }, async (req) => {
+    const cur = await loadProjectSettings();
+    const next = normalizeProjectSettings({ ...cur, ...(req.body || {}) });
+    await query(
+      `INSERT INTO project_settings (key, value, updated_at)
+       VALUES ('project', $1::jsonb, now())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+      [JSON.stringify(next)],
+    );
+    clearCoverageCache();
+    return { ...next, osrmConfigured: Boolean(process.env.OSRM_URL) };
+  });
+
   // Presupuesto óptico manual
   app.post('/budget', async (req, reply) => {
     try {
@@ -38,7 +124,7 @@ export default async function analysisRoutes(app) {
 
   app.get('/budget/params', async () => ({ ponClasses: PON_CLASSES, splitterLossDb: SPLITTER_LOSS_DB }));
 
-  // Viabilidad de cobertura: CTO/NAP dentro de un radio con puertos libres
+  // Viabilidad de cobertura por calles (OSRM) / postes / recta + polígono isodistancia
   app.get('/coverage', {
     schema: {
       querystring: {
@@ -47,28 +133,176 @@ export default async function analysisRoutes(app) {
         properties: {
           lat: { type: 'number' },
           lng: { type: 'number' },
-          radius: { type: 'number', default: 150 },
+          radius: { type: 'number' },
+          margin: { type: 'number' },
+          corridor: { type: 'number' },
+          mode: { type: 'string', enum: ['streets', 'poles', 'straight'] },
+          poleMaxSpan: { type: 'number' },
+          includePolygon: { type: 'boolean', default: true },
         },
       },
     },
   }, async (req) => {
-    const { lat, lng, radius } = req.query;
-    const { rows } = await query(
+    const base = await loadProjectSettings();
+    const settings = mergeCoverageQuery(base, req.query);
+    const { lat, lng, includePolygon = true } = req.query;
+
+    const { rows: candidates } = await query(
       `WITH p AS (SELECT ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography AS g)
        SELECT e.id, e.name, e.status, ST_X(e.geom) AS lng, ST_Y(e.geom) AS lat,
-              ROUND(ST_Distance(e.geom::geography, p.g)::numeric, 1)::float8 AS distance_m,
-              COALESCE((SELECT SUM(s.ratio) FROM splitters s WHERE s.element_id = e.id
-                         AND s.allows_client = true
-                          AND s.level = (SELECT MAX(level) FROM splitters WHERE element_id = e.id AND allows_client = true)), 0)::int AS capacity,
-              (SELECT COUNT(*) FROM clients c WHERE c.element_id = e.id)::int AS used
+              ${CTO_CAPACITY_SQL}
          FROM elements e, p
-        WHERE e.type = 'CTO' AND ST_DWithin(e.geom::geography, p.g, $3)
-        ORDER BY distance_m`,
-      [lng, lat, radius],
+        WHERE e.type = 'CTO' AND ST_DWithin(e.geom::geography, p.g, $3)`,
+      [lng, lat, settings.maxDropDistanceM],
     );
-    const naps = rows.map(r => ({ ...r, free: Math.max(r.capacity - r.used, 0) }));
-    const best = naps.find(n => n.free > 0) || null;
-    return { viable: !!best, best, candidates: naps, radius };
+
+    let poles = [];
+    if (settings.coverageMode === 'poles') {
+      const { rows } = await query(
+        `WITH p AS (SELECT ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography AS g)
+         SELECT id, name, ST_X(geom) AS lng, ST_Y(geom) AS lat
+           FROM elements, p
+          WHERE type = 'POSTE' AND ST_DWithin(geom::geography, p.g, $3)
+          LIMIT 2500`,
+        [lng, lat, settings.maxDropDistanceM + 200],
+      );
+      poles = rows;
+    }
+
+    return evaluateViability({
+      origin: { lat, lng },
+      candidates,
+      poles,
+      settings,
+      osrmUrl: process.env.OSRM_URL,
+      includePolygon,
+    });
+  });
+
+  // Área de cobertura por calles para una NAP específica (u otro elemento)
+  app.get('/elements/:id/coverage', {
+    schema: {
+      querystring: {
+        type: 'object',
+        properties: {
+          radius: { type: 'number' },
+          margin: { type: 'number' },
+          corridor: { type: 'number' },
+          mode: { type: 'string', enum: ['streets', 'poles', 'straight'] },
+          poleMaxSpan: { type: 'number' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const id = Number(req.params.id);
+    const { rows } = await query(
+      `SELECT e.id, e.type, e.name, e.status, ST_X(e.geom) AS lng, ST_Y(e.geom) AS lat,
+              ${CTO_CAPACITY_SQL}
+         FROM elements e WHERE e.id = $1`,
+      [id],
+    );
+    const el = rows[0];
+    if (!el) return reply.code(404).send({ error: 'Elemento no encontrado' });
+
+    const base = await loadProjectSettings();
+    const settings = mergeCoverageQuery(base, req.query);
+    let poles = [];
+    if (settings.coverageMode === 'poles') {
+      const pr = await query(
+        `WITH p AS (SELECT ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography AS g)
+         SELECT id, name, ST_X(geom) AS lng, ST_Y(geom) AS lat
+           FROM elements, p
+          WHERE type = 'POSTE' AND ST_DWithin(geom::geography, p.g, $3)
+          LIMIT 2500`,
+        [el.lng, el.lat, settings.maxDropDistanceM + 200],
+      );
+      poles = pr.rows;
+    }
+
+    const area = await computePointCoverageArea({
+      origin: { lat: el.lat, lng: el.lng },
+      poles,
+      settings,
+      osrmUrl: process.env.OSRM_URL,
+    });
+    const free = Math.max((el.capacity ?? 0) - (el.used ?? 0), 0);
+    return {
+      element: { ...el, free },
+      ...area,
+    };
+  });
+
+  // Polígonos de cobertura por calles de todas las NAPs (CTO) del proyecto
+  app.get('/coverage/naps', {
+    schema: {
+      querystring: {
+        type: 'object',
+        properties: {
+          radius: { type: 'number' },
+          margin: { type: 'number' },
+          corridor: { type: 'number' },
+          mode: { type: 'string', enum: ['streets', 'poles', 'straight'] },
+          poleMaxSpan: { type: 'number' },
+        },
+      },
+    },
+  }, async (req) => {
+    const base = await loadProjectSettings();
+    const settings = mergeCoverageQuery(base, req.query);
+    const { rows: allCtos } = await query(
+      `SELECT e.id, e.name, e.status, ST_X(e.geom) AS lng, ST_Y(e.geom) AS lat,
+              ${CTO_CAPACITY_SQL}
+         FROM elements e
+        WHERE e.type = 'CTO'
+        ORDER BY e.id
+        LIMIT 101`,
+    );
+    const truncated = allCtos.length > 100;
+    const ctos = allCtos.slice(0, 100);
+
+    let allPoles = [];
+    if (settings.coverageMode === 'poles') {
+      const pr = await query(`SELECT id, name, ST_X(geom) AS lng, ST_Y(geom) AS lat FROM elements WHERE type = 'POSTE' LIMIT 5000`);
+      allPoles = pr.rows;
+    }
+
+    const naps = await mapPool(ctos, 4, async (cto) => {
+      const area = await computePointCoverageArea({
+        origin: { lat: cto.lat, lng: cto.lng },
+        poles: allPoles,
+        settings,
+        osrmUrl: process.env.OSRM_URL,
+      });
+      const free = Math.max((cto.capacity ?? 0) - (cto.used ?? 0), 0);
+      return {
+        id: cto.id,
+        name: cto.name,
+        status: cto.status,
+        lat: cto.lat,
+        lng: cto.lng,
+        capacity: cto.capacity,
+        used: cto.used,
+        free,
+        methodUsed: area.methodUsed,
+        polygon: area.polygon,
+      };
+    });
+
+    const firstArea = naps[0];
+    return {
+      count: naps.length,
+      truncated,
+      radius: settings.maxDropDistanceM,
+      dropMarginM: settings.dropMarginM,
+      effectiveStreetM: Math.max(0, settings.maxDropDistanceM - settings.dropMarginM),
+      streetCorridorWidthM: settings.streetCorridorWidthM,
+      modeRequested: settings.coverageMode,
+      methodUsed: firstArea?.methodUsed || (settings.coverageMode === 'straight' ? 'straight' : process.env.OSRM_URL ? 'osrm' : 'straight'),
+      fallbackReason: !process.env.OSRM_URL && settings.coverageMode === 'streets'
+        ? 'OSRM_URL no configurado; usando radio en línea recta'
+        : null,
+      naps,
+    };
   });
 
   // Traza aguas abajo desde un hilo: sigue fusiones, cables y splitters hasta los extremos libres.

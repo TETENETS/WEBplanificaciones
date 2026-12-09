@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   MapContainer,
   CircleMarker,
+  Polygon,
   Polyline,
   Circle,
   Popup,
@@ -14,17 +15,42 @@ import {
 import type { LatLngBoundsExpression } from 'leaflet';
 import L from 'leaflet';
 import {
+  AllNapsCoverageResult,
   api,
   AppConfig,
   AutoBudgetPath,
   AutoBudgetResult,
   AutoRoute,
   Cable,
+  CoverageMode,
   CoverageResult,
   ElementType,
   FlashlightResult,
+  GeoMultiPolygon,
+  NapCoverageArea,
   NetElement,
+  ProjectSettings,
 } from './api';
+
+const DEFAULT_PROJECT_SETTINGS: ProjectSettings = {
+  maxDropDistanceM: 150,
+  dropMarginM: 20,
+  streetCorridorWidthM: 18,
+  coverageMode: 'streets',
+  poleMaxSpanM: 80,
+};
+
+function multiToLeaflet(poly: GeoMultiPolygon | null | undefined): [number, number][][][] {
+  if (!poly?.coordinates?.length) return [];
+  return poly.coordinates.map(p => p.map(ring => ring.map(([lng, lat]) => [lat, lng] as [number, number])));
+}
+
+function napCoverageColor(free: number, capacity: number) {
+  if (capacity <= 0) return '#64748b';
+  if (free > 2) return '#16a34a';
+  if (free >= 1) return '#d97706';
+  return '#dc2626';
+}
 import { HAS_DIAGRAM, STATUSES, TYPE_STYLE, elementColor, isEmptyDiagram } from './elementTypes';
 import BoxEditor from './components/BoxEditor';
 import BudgetPanel from './components/BudgetPanel';
@@ -170,8 +196,20 @@ export default function App() {
   const [detourLimit, setDetourLimit] = useState(1.4);
   // línea guía (recta A→B) que queda visible mientras se agregan postes
   const [guide, setGuide] = useState<[number, number][] | null>(null);
+  const [projectSettings, setProjectSettings] = useState<ProjectSettings>(DEFAULT_PROJECT_SETTINGS);
   const [radius, setRadius] = useState(150);
+  const [dropMargin, setDropMargin] = useState(20);
+  const [corridorWidth, setCorridorWidth] = useState(18);
+  const [coverageMode, setCoverageMode] = useState<CoverageMode>('streets');
   const [coverage, setCoverage] = useState<{ lat: number; lng: number; result: CoverageResult } | null>(null);
+  const [activeCovCandidateId, setActiveCovCandidateId] = useState<number | null>(null);
+  const [coverageLoading, setCoverageLoading] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [selectedNapCoverage, setSelectedNapCoverage] = useState<NapCoverageArea | null>(null);
+  const [selectedNapLoading, setSelectedNapLoading] = useState(false);
+  const [showAllNapCoverage, setShowAllNapCoverage] = useState(false);
+  const [allNapsCoverage, setAllNapsCoverage] = useState<AllNapsCoverageResult | null>(null);
+  const [allNapsLoading, setAllNapsLoading] = useState(false);
   const [editing, setEditing] = useState<NetElement | null>(null);
   const [flash, setFlash] = useState<FlashlightResult | null>(null);
   const [editCable, setEditCable] = useState<Cable | null>(null);
@@ -207,6 +245,13 @@ export default function App() {
   useEffect(() => {
     reload();
     api.config().then(c => { setConfig(c); setConfigLoaded(true); }).catch(() => setConfigLoaded(true));
+    api.settings().then(s => {
+      setProjectSettings(s);
+      setRadius(s.maxDropDistanceM);
+      setDropMargin(s.dropMarginM);
+      setCorridorWidth(s.streetCorridorWidthM);
+      setCoverageMode(s.coverageMode);
+    }).catch(() => {});
   }, [reload]);
 
   useEffect(() => {
@@ -230,9 +275,71 @@ export default function App() {
 
   const elementById = useMemo(() => new Map(elements.map(e => [e.id, e])), [elements]);
   const poles = useMemo(() => elements.filter(e => e.type === 'POSTE'), [elements]);
+  const ctos = useMemo(() => elements.filter(e => e.type === 'CTO'), [elements]);
   const litCables = useMemo(() => new Set(flash?.cables ?? []), [flash]);
 
   const fail = (err: unknown) => setError((err as Error).message);
+
+  const loadAllNapsCoverage = useCallback(async (s: ProjectSettings) => {
+    setAllNapsLoading(true);
+    try {
+      const res = await api.allNapsCoverage({
+        radius: s.maxDropDistanceM,
+        margin: s.dropMarginM,
+        corridor: s.streetCorridorWidthM,
+        mode: s.coverageMode,
+        poleMaxSpan: s.poleMaxSpanM,
+      });
+      setAllNapsCoverage(res);
+    } catch (err) {
+      fail(err);
+    } finally {
+      setAllNapsLoading(false);
+    }
+  }, []);
+
+  const toggleAllNapCoverage = useCallback(() => {
+    setShowAllNapCoverage(prev => {
+      const next = !prev;
+      if (next) {
+        void loadAllNapsCoverage({
+          ...projectSettings,
+          maxDropDistanceM: radius,
+          dropMarginM: dropMargin,
+          streetCorridorWidthM: corridorWidth,
+          coverageMode,
+        });
+      }
+      return next;
+    });
+  }, [loadAllNapsCoverage, projectSettings, radius, dropMargin, corridorWidth, coverageMode]);
+
+  const saveProjectSettings = useCallback(async () => {
+    setSavingSettings(true);
+    try {
+      const saved = await api.updateSettings({
+        maxDropDistanceM: radius,
+        dropMarginM: dropMargin,
+        streetCorridorWidthM: corridorWidth,
+        coverageMode,
+      });
+      setProjectSettings(saved);
+      setInfo(`Estándar guardado: máx. ${saved.maxDropDistanceM} m (${Math.max(0, saved.maxDropDistanceM - saved.dropMarginM)} m calle + ${saved.dropMarginM} m acometida)`);
+      if (showAllNapCoverage) void loadAllNapsCoverage(saved);
+      if (selectedNapCoverage) {
+        api.elementCoverage(selectedNapCoverage.element.id, {
+          radius: saved.maxDropDistanceM,
+          margin: saved.dropMarginM,
+          corridor: saved.streetCorridorWidthM,
+          mode: saved.coverageMode,
+        }).then(setSelectedNapCoverage).catch(() => {});
+      }
+    } catch (err) {
+      fail(err);
+    } finally {
+      setSavingSettings(false);
+    }
+  }, [radius, dropMargin, corridorWidth, coverageMode, showAllNapCoverage, loadAllNapsCoverage, selectedNapCoverage]);
 
   const switchMode = useCallback((m: Mode) => {
     setMode(m);
@@ -240,6 +347,7 @@ export default function App() {
     setRoutePreview(null);
     setNoPoles(null);
     setCoverage(null);
+    setActiveCovCandidateId(null);
     setInfo(null);
     if (m.kind !== 'flashlight' && m.kind !== 'budget') {
       setFlash(null);
@@ -357,6 +465,10 @@ export default function App() {
 
   const onMapClick = async (lat: number, lng: number) => {
     try {
+      if (mode.kind === 'select') {
+        if (selectedNapCoverage) setSelectedNapCoverage(null);
+        return;
+      }
       if (mode.kind === 'add') {
         // las cajas se ubican sobre el poste más cercano
         let pole: NetElement | undefined;
@@ -370,7 +482,20 @@ export default function App() {
       } else if (mode.kind === 'cable' && draft && !autoRoute) {
         setDraft({ ...draft, points: [...draft.points, [lng, lat]] });
       } else if (mode.kind === 'coverage') {
-        setCoverage({ lat, lng, result: await api.coverage(lat, lng, radius) });
+        setCoverageLoading(true);
+        try {
+          const result = await api.coverage(lat, lng, {
+            radius,
+            margin: dropMargin,
+            corridor: corridorWidth,
+            mode: coverageMode,
+            poleMaxSpan: projectSettings.poleMaxSpanM,
+          });
+          setCoverage({ lat, lng, result });
+          setActiveCovCandidateId(result.best?.id ?? result.candidates[0]?.id ?? null);
+        } finally {
+          setCoverageLoading(false);
+        }
       }
     } catch (err) {
       fail(err);
@@ -402,6 +527,28 @@ export default function App() {
   };
 
   const onElementClick = async (el: NetElement) => {
+    if (mode.kind === 'select') {
+      if (el.type === 'CTO') {
+        setSelectedNapLoading(true);
+        try {
+          const area = await api.elementCoverage(el.id, {
+            radius: projectSettings.maxDropDistanceM,
+            margin: projectSettings.dropMarginM,
+            corridor: projectSettings.streetCorridorWidthM,
+            mode: projectSettings.coverageMode,
+            poleMaxSpan: projectSettings.poleMaxSpanM,
+          });
+          setSelectedNapCoverage(area);
+        } catch (err) {
+          fail(err);
+        } finally {
+          setSelectedNapLoading(false);
+        }
+      } else if (selectedNapCoverage) {
+        setSelectedNapCoverage(null);
+      }
+      return;
+    }
     if (mode.kind !== 'cable') return;
     if (!draft) {
       setRoutePreview(null);
@@ -562,7 +709,7 @@ export default function App() {
       case 'cable': return `Trazar cable · ${autoRoute ? 'Automático por postes' : 'Manual'}`;
       case 'editCable': return editCable ? `Editando ${editCable.name} (${editCable.coordinates.length} vértices)` : 'Editar cable · Clic en un cable del mapa';
       case 'flashlight': return flash ? `Linterna · ${flash.cables.length} cables iluminados` : 'Linterna óptica · Selecciona un extremo en un diagrama';
-      case 'coverage': return `Viabilidad · Radio ${radius} m · Clic en ubicación del cliente`;
+      case 'coverage': return `Viabilidad · Máx. ${radius} m (${Math.max(0, radius - dropMargin)} m calle + ${dropMargin} m acometida) · Clic en ubicación del cliente`;
       case 'budget': return `Presupuesto óptico (${budgetPonClass}) · Cálculo automático de red`;
       case 'poles': return 'Importación CSV y visibilidad de postes';
     }
@@ -588,6 +735,10 @@ export default function App() {
           showPoles={showPoles}
           onTogglePoles={() => setShowPoles(s => !s)}
           poleCount={poles.length}
+          showAllNapCoverage={showAllNapCoverage}
+          napCoverageLoading={allNapsLoading}
+          napCount={ctos.length}
+          onToggleAllNapCoverage={toggleAllNapCoverage}
           hasFlash={!!flash}
           autoBudget={autoBudget}
           autoBudgetLoading={autoBudgetLoading}
@@ -695,6 +846,24 @@ export default function App() {
                   <Popup>
                     <b>{el.name}</b><br />{TYPE_STYLE[el.type]?.label} · {statusLabel(el.status)}
                     {isEmptyDiagram(el) && <><br /><i>Diagrama lógico vacío</i></>}
+                    {el.type === 'CTO' && (
+                      <div className="cov-popup-badge">
+                        {selectedNapLoading && selectedNapCoverage?.element.id !== el.id ? (
+                          'Calculando área de cobertura…'
+                        ) : selectedNapCoverage?.element.id === el.id ? (
+                          <>
+                            <b>Cobertura {selectedNapCoverage.radius} m</b> ({selectedNapCoverage.effectiveStreetM} m calle + {selectedNapCoverage.dropMarginM} m) ·{' '}
+                            <b>{selectedNapCoverage.element.free}/{selectedNapCoverage.element.capacity}</b> libres
+                            <br />
+                            <span className="muted">
+                              {selectedNapCoverage.methodUsed === 'osrm' ? 'Según calles (OSRM)' : selectedNapCoverage.methodUsed === 'poles' ? 'Según postes' : 'Radio directo'}
+                            </span>
+                          </>
+                        ) : (
+                          <>Cobertura estándar: {projectSettings.maxDropDistanceM} m ({Math.max(0, projectSettings.maxDropDistanceM - projectSettings.dropMarginM)} m calle + {projectSettings.dropMarginM} m)</>
+                        )}
+                      </div>
+                    )}
                     <table className="props">
                       <tbody>
                         {Object.entries(el.properties || {}).filter(([, v]) => v).map(([k, v]) => (
@@ -704,6 +873,9 @@ export default function App() {
                     </table>
                     <div className="popup-actions">
                       {HAS_DIAGRAM.includes(el.type) && <button onClick={() => openDiagram(el)}>Diagrama</button>}
+                      {el.type === 'CTO' && selectedNapCoverage?.element.id === el.id && (
+                        <button onClick={() => setSelectedNapCoverage(null)}>Ocultar área</button>
+                      )}
                       <button onClick={() => setEditing(el)}>Editar datos</button>
                       <button className="danger" onClick={() => remove(() => api.deleteElement(el.id))}>Eliminar</button>
                     </div>
@@ -724,16 +896,92 @@ export default function App() {
             </CircleMarker>
           ))}
 
-          {coverage && (
-            <>
-              <Circle center={[coverage.lat, coverage.lng]} radius={coverage.result.radius}
-                pathOptions={{ color: coverage.result.viable ? '#16a34a' : '#dc2626', fillOpacity: 0.08 }} />
-              {coverage.result.best && (
-                <Polyline positions={[[coverage.lat, coverage.lng], [coverage.result.best.lat, coverage.result.best.lng]]}
-                  pathOptions={{ color: '#16a34a', dashArray: '4 4' }} />
-              )}
-            </>
-          )}
+          {/* Área de cobertura de todas las NAPs (toggle en barra superior) */}
+          {showAllNapCoverage && allNapsCoverage?.naps.map(nap => {
+            const poly = multiToLeaflet(nap.polygon);
+            const col = napCoverageColor(nap.free, nap.capacity);
+            return poly.length > 0 ? (
+              <Polygon
+                key={`all-nap-cov-${nap.id}`}
+                positions={poly}
+                pathOptions={{ color: col, weight: 1.5, fillColor: col, fillOpacity: 0.11, dashArray: '4 3' }}
+              >
+                <Tooltip sticky>
+                  <b>{nap.name}</b> · Cobertura {allNapsCoverage.radius} m ({allNapsCoverage.effectiveStreetM} m calle + {allNapsCoverage.dropMarginM} m) · {nap.free}/{nap.capacity} libres
+                </Tooltip>
+              </Polygon>
+            ) : null;
+          })}
+
+          {/* Área de cobertura automática al seleccionar una NAP */}
+          {selectedNapCoverage && (() => {
+            const poly = multiToLeaflet(selectedNapCoverage.polygon);
+            const el = selectedNapCoverage.element;
+            const col = el.type === 'CTO' ? napCoverageColor(el.free, el.capacity) : '#0284c7';
+            return poly.length > 0 ? (
+              <Polygon
+                key={`sel-nap-cov-${el.id}`}
+                positions={poly}
+                pathOptions={{ color: col, weight: 2.5, fillColor: col, fillOpacity: 0.16 }}
+              >
+                <Tooltip sticky>
+                  <b>Área de cobertura {el.name}</b> · {selectedNapCoverage.radius} m ({selectedNapCoverage.effectiveStreetM} m calle + {selectedNapCoverage.dropMarginM} m)
+                  {el.type === 'CTO' && ` · ${el.free}/${el.capacity} puertos libres`}
+                </Tooltip>
+              </Polygon>
+            ) : (
+              <Circle center={[el.lat, el.lng]} radius={selectedNapCoverage.radius}
+                pathOptions={{ color: col, weight: 2, fillColor: col, fillOpacity: 0.14 }} />
+            );
+          })()}
+
+          {/* Área de viabilidad del prospecto y ruta real por calle */}
+          {coverage && (() => {
+            const r = coverage.result;
+            const poly = multiToLeaflet(r.polygon);
+            const covColor = r.viable ? '#16a34a' : '#dc2626';
+            const activeCand = r.candidates.find(c => c.id === activeCovCandidateId) || r.best || r.candidates[0] || null;
+            const routeCoords = activeCand?.route_coordinates?.length
+              ? activeCand.route_coordinates.map(([lng, lat]) => [lat, lng] as [number, number])
+              : activeCand
+                ? [[coverage.lat, coverage.lng] as [number, number], [activeCand.lat, activeCand.lng] as [number, number]]
+                : null;
+            const routeCol = activeCand?.viable ? '#16a34a' : activeCand?.reachable ? '#d97706' : '#dc2626';
+            return (
+              <>
+                {poly.length > 0 ? (
+                  <Polygon
+                    positions={poly}
+                    pathOptions={{ color: covColor, weight: 2.5, fillColor: covColor, fillOpacity: 0.14 }}
+                  />
+                ) : (
+                  <Circle
+                    center={[coverage.lat, coverage.lng]}
+                    radius={r.radius}
+                    pathOptions={{ color: covColor, weight: 2, fillOpacity: 0.1 }}
+                  />
+                )}
+                {routeCoords && activeCand && (
+                  <Polyline
+                    positions={routeCoords}
+                    pathOptions={{ color: routeCol, weight: 3.5, dashArray: activeCand.viable ? '6 4' : '4 6' }}
+                  >
+                    <Tooltip permanent direction="top" className="kp-tip">
+                      {activeCand.name}: {activeCand.distance_m != null ? `${activeCand.distance_m} m` : 'Sin ruta'}
+                      {activeCand.street_m != null ? ` (${activeCand.street_m} m + ${activeCand.drop_margin_m} m)` : ''}
+                    </Tooltip>
+                  </Polyline>
+                )}
+                <CircleMarker
+                  center={[coverage.lat, coverage.lng]}
+                  radius={6}
+                  pathOptions={{ color: '#ffffff', weight: 2, fillColor: covColor, fillOpacity: 1 }}
+                >
+                  <Tooltip direction="right">Prospecto consultado</Tooltip>
+                </CircleMarker>
+              </>
+            );
+          })()}
         </MapContainer>
 
         {/* Píldora flotante para restaurar barra superior si está minimizada */}
@@ -932,17 +1180,147 @@ export default function App() {
 
                 {mode.kind === 'coverage' && (
                   <>
-                    <label>Radio de búsqueda (m)<input type="number" value={radius} onChange={e => setRadius(Number(e.target.value))} /></label>
-                    <p className="muted">Haz clic en el mapa sobre la dirección del cliente.</p>
+                    <div className="cov-method-bar" role="group" aria-label="Método de cálculo de viabilidad">
+                      {([
+                        { id: 'streets' as const, label: 'Calles (OSRM)' },
+                        { id: 'poles' as const, label: 'Postes' },
+                        { id: 'straight' as const, label: 'Recta' },
+                      ]).map(opt => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className={`cov-method-pill ${coverageMode === opt.id ? 'active' : ''}`}
+                          onClick={() => {
+                            setCoverageMode(opt.id);
+                            if (coverage) {
+                              setCoverageLoading(true);
+                              api.coverage(coverage.lat, coverage.lng, {
+                                radius,
+                                margin: dropMargin,
+                                corridor: corridorWidth,
+                                mode: opt.id,
+                                poleMaxSpan: projectSettings.poleMaxSpanM,
+                              }).then(res => {
+                                setCoverage({ lat: coverage.lat, lng: coverage.lng, result: res });
+                                setActiveCovCandidateId(res.best?.id ?? res.candidates[0]?.id ?? null);
+                              }).catch(fail).finally(() => setCoverageLoading(false));
+                            }
+                          }}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="cov-settings-grid">
+                      <label>Máx. cliente (m)
+                        <input id="cov-max-m" type="number" min={20} max={2000} step={10} value={radius}
+                          onChange={e => setRadius(Number(e.target.value) || 0)} />
+                      </label>
+                      <label>Margen acom. (m)
+                        <input id="cov-margin-m" type="number" min={0} max={200} step={5} value={dropMargin}
+                          onChange={e => setDropMargin(Number(e.target.value) || 0)} />
+                      </label>
+                      <label>Ancho calle (m)
+                        <input id="cov-corridor-m" type="number" min={5} max={60} step={2} value={corridorWidth}
+                          onChange={e => setCorridorWidth(Number(e.target.value) || 18)} />
+                      </label>
+                    </div>
+
+                    <div className="cov-summary-line">
+                      <span>Recorrido máx. calle: <b>{Math.max(0, radius - dropMargin)} m</b></span>
+                      <span>
+                        {config.osrmConfigured
+                          ? '● OSRM activo'
+                          : coverageMode === 'streets'
+                            ? '○ Sin OSRM (usa recta)'
+                            : coverageMode === 'poles'
+                              ? '● Red de postes'
+                              : '● Línea recta'}
+                      </span>
+                    </div>
+
+                    <div className="cov-actions-row">
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={savingSettings}
+                        title="Guardar distancia máxima, margen de acometida y método como estándar global del proyecto"
+                        onClick={() => void saveProjectSettings()}
+                      >
+                        {savingSettings ? 'Guardando…' : 'Guardar estándar'}
+                      </button>
+                      <button
+                        type="button"
+                        className={showAllNapCoverage ? 'active' : ''}
+                        title="Mostrar u ocultar el área de cobertura por calles de todas las NAPs"
+                        onClick={toggleAllNapCoverage}
+                      >
+                        {showAllNapCoverage ? 'Ocultar NAPs' : 'Todas las NAPs'}
+                      </button>
+                    </div>
+
+                    <p className="muted">
+                      {coverageLoading
+                        ? 'Calculando rutas por calles y área de luz…'
+                        : 'Haz clic en el mapa sobre la ubicación del cliente.'}
+                    </p>
+
                     {coverage && (
-                      <div className={`result ${coverage.result.viable ? 'ok' : 'bad'}`}>
-                        {coverage.result.viable
-                          ? <>✔ Viable: <b>{coverage.result.best!.name}</b> a {coverage.result.best!.distance_m} m ({coverage.result.best!.free} puertos libres)</>
-                          : <>✘ Sin cobertura con puertos libres en {coverage.result.radius} m</>}
-                        <ul>{coverage.result.candidates.map(c => (
-                          <li key={c.id}>{c.name}: {c.distance_m} m · {c.used}/{c.capacity} usados</li>
-                        ))}</ul>
-                      </div>
+                      <>
+                        {coverage.result.fallbackReason && (
+                          <div className="result warn">⚠ {coverage.result.fallbackReason}</div>
+                        )}
+                        <div className={`result ${coverage.result.viable ? 'ok' : 'bad'}`}>
+                          {coverage.result.viable
+                            ? <>✔ Viable: <b>{coverage.result.best!.name}</b> · <b>{coverage.result.best!.distance_m} m</b> total ({coverage.result.best!.street_m} m {coverage.result.methodUsed === 'osrm' ? 'calle' : coverage.result.methodUsed === 'poles' ? 'postes' : 'recta'} + {coverage.result.best!.drop_margin_m} m · {coverage.result.best!.free} libres)</>
+                            : <>✘ Sin NAP viable dentro de {coverage.result.radius} m ({coverage.result.effectiveStreetM} m {coverage.result.methodUsed === 'osrm' ? 'calle' : coverage.result.methodUsed === 'poles' ? 'postes' : 'recta'} + {coverage.result.dropMarginM} m margen)</>}
+                        </div>
+
+                        {coverage.result.candidates.length > 0 && (
+                          <div className="cov-cand-list">
+                            {coverage.result.candidates.map(c => {
+                              const tone = c.viable ? 'ok' : c.reachable ? 'warn' : 'bad';
+                              const active = (activeCovCandidateId ?? coverage.result.best?.id) === c.id;
+                              return (
+                                <button
+                                  key={c.id}
+                                  type="button"
+                                  className={`cov-cand-card ${tone} ${active ? 'active' : ''}`}
+                                  onClick={() => setActiveCovCandidateId(c.id)}
+                                >
+                                  <div className="cov-cand-head">
+                                    <b>{c.name}</b>
+                                    <span>
+                                      {c.viable
+                                        ? `${c.distance_m} m · ✔ ${c.free}/${c.capacity} libres`
+                                        : c.reachable
+                                          ? `${c.distance_m} m · Sin puertos`
+                                          : c.distance_m != null
+                                            ? `${c.distance_m} m (excede)`
+                                            : 'Sin ruta'}
+                                    </span>
+                                  </div>
+                                  <div className="cov-cand-meta">
+                                    <span>
+                                      {c.street_m != null
+                                        ? `Recorrido ${c.street_m} m + ${c.drop_margin_m} m`
+                                        : 'Inalcanzable por red'}
+                                    </span>
+                                    <span>Recta: {c.straight_m} m</span>
+                                  </div>
+                                  {!c.viable && c.reason && (
+                                    <div className="cov-cand-note">
+                                      {c.reason}
+                                      {c.detour_ratio >= 1.35 && ` (rodeo ${c.detour_ratio}× vs recta)`}
+                                    </div>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </>
                     )}
                   </>
                 )}

@@ -251,3 +251,12 @@ export function IconRestore({ className }: IconProps) {
   );
 }
 
+export function IconNapArea({ className }: IconProps) {
+  return (
+    <svg {...base} className={className}>
+      <polygon points="4,9 12,3 20,8 18,19 7,20" fill="currentColor" fillOpacity="0.16" />
+      <circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
