@@ -1,5 +1,6 @@
 import zlib from 'node:zlib';
 import { query } from '../db.js';
+import { normalizeOsrmUrl } from '../coverage.js';
 
 const TYPE_INFO = {
   NODO: { folder: 'Nodos principales', color: 'ff7a1f6d', scale: 1.3 },
@@ -104,6 +105,6 @@ export default async function exportRoutes(app) {
   app.get('/config', async () => ({
     googleMapsKey: process.env.GOOGLE_MAPS_API_KEY || null,
     mapCenter: process.env.MAP_CENTER ? process.env.MAP_CENTER.split(',').map(Number) : null,
-    osrmConfigured: Boolean(process.env.OSRM_URL),
+    osrmConfigured: Boolean(normalizeOsrmUrl(process.env.OSRM_URL)),
   }));
 }

@@ -1,5 +1,6 @@
 import { query, tx } from '../db.js';
 import { parseCsv } from '../csv.js';
+import { normalizeOsrmUrl } from '../coverage.js';
 
 const R = 6371008.8;
 const rad = d => (d * Math.PI) / 180;
@@ -48,10 +49,10 @@ export function routeThroughPoles(from, to, poles, maxSpan) {
  * configurado o no responde: en ese caso se usa la distancia en línea recta.
  */
 export async function streetRoute(from, to) {
-  const base = process.env.OSRM_URL;
+  const base = normalizeOsrmUrl(process.env.OSRM_URL);
   if (!base) return null;
   try {
-    const url = `${base.replace(/\/$/, '')}/route/v1/foot/${from.lng},${from.lat};${to.lng},${to.lat}?overview=full&geometries=geojson`;
+    const url = `${base}/route/v1/foot/${from.lng},${from.lat};${to.lng},${to.lat}?overview=full&geometries=geojson`;
     const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
     if (!res.ok) return null;
     const data = await res.json();

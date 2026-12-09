@@ -6,7 +6,9 @@ import {
   computePointCoverageArea,
   DEFAULT_PROJECT_SETTINGS,
   evaluateViability,
+  normalizeOsrmUrl,
   normalizeProjectSettings,
+  probeOsrmStatus,
 } from '../coverage.js';
 
 async function loadProjectSettings() {
@@ -60,7 +62,7 @@ export default async function analysisRoutes(app) {
   // Configuración estándar de cobertura / viabilidad del proyecto
   app.get('/settings', async () => {
     const settings = await loadProjectSettings();
-    return { ...settings, osrmConfigured: Boolean(process.env.OSRM_URL) };
+    return { ...settings, osrmConfigured: Boolean(normalizeOsrmUrl(process.env.OSRM_URL)) };
   });
 
   app.patch('/settings', {
@@ -86,7 +88,32 @@ export default async function analysisRoutes(app) {
       [JSON.stringify(next)],
     );
     clearCoverageCache();
-    return { ...next, osrmConfigured: Boolean(process.env.OSRM_URL) };
+    return { ...next, osrmConfigured: Boolean(normalizeOsrmUrl(process.env.OSRM_URL)) };
+  });
+
+  // Diagnóstico vivo de conectividad OSRM (/route y /table)
+  app.get('/osrm/status', async (req) => {
+    let origin = null;
+    const qLat = Number(req.query?.lat);
+    const qLng = Number(req.query?.lng);
+    if (Number.isFinite(qLat) && Number.isFinite(qLng)) {
+      origin = { lat: qLat, lng: qLng };
+    } else if (process.env.MAP_CENTER) {
+      const parts = process.env.MAP_CENTER.split(',').map(Number);
+      if (Number.isFinite(parts[0]) && Number.isFinite(parts[1])) {
+        origin = { lat: parts[0], lng: parts[1] };
+      }
+    }
+    if (!origin) {
+      try {
+        const { rows } = await query(`SELECT ST_Y(geom) AS lat, ST_X(geom) AS lng FROM elements LIMIT 1`);
+        if (rows[0] && Number.isFinite(rows[0].lat) && Number.isFinite(rows[0].lng)) {
+          origin = { lat: rows[0].lat, lng: rows[0].lng };
+        }
+      } catch { /* fallback to default */ }
+    }
+    if (!origin) origin = { lat: 10.1381, lng: -64.7079 };
+    return probeOsrmStatus({ osrmUrl: process.env.OSRM_URL, origin });
   });
 
   // Presupuesto óptico manual
@@ -176,6 +203,7 @@ export default async function analysisRoutes(app) {
       settings,
       osrmUrl: process.env.OSRM_URL,
       includePolygon,
+      logger: req.log,
     });
   });
 
@@ -224,6 +252,7 @@ export default async function analysisRoutes(app) {
       poles,
       settings,
       osrmUrl: process.env.OSRM_URL,
+      logger: req.log,
     });
     const free = Math.max((el.capacity ?? 0) - (el.used ?? 0), 0);
     return {
@@ -272,6 +301,7 @@ export default async function analysisRoutes(app) {
         poles: allPoles,
         settings,
         osrmUrl: process.env.OSRM_URL,
+        logger: req.log,
       });
       const free = Math.max((cto.capacity ?? 0) - (cto.used ?? 0), 0);
       return {
@@ -284,11 +314,13 @@ export default async function analysisRoutes(app) {
         used: cto.used,
         free,
         methodUsed: area.methodUsed,
+        fallbackReason: area.fallbackReason || null,
         polygon: area.polygon,
       };
     });
 
     const firstArea = naps[0];
+    const normOsrm = Boolean(normalizeOsrmUrl(process.env.OSRM_URL));
     return {
       count: naps.length,
       truncated,
@@ -297,10 +329,11 @@ export default async function analysisRoutes(app) {
       effectiveStreetM: Math.max(0, settings.maxDropDistanceM - settings.dropMarginM),
       streetCorridorWidthM: settings.streetCorridorWidthM,
       modeRequested: settings.coverageMode,
-      methodUsed: firstArea?.methodUsed || (settings.coverageMode === 'straight' ? 'straight' : process.env.OSRM_URL ? 'osrm' : 'straight'),
-      fallbackReason: !process.env.OSRM_URL && settings.coverageMode === 'streets'
-        ? 'OSRM_URL no configurado; usando radio en línea recta'
-        : null,
+      methodUsed: firstArea?.methodUsed || (settings.coverageMode === 'straight' ? 'straight' : normOsrm ? 'osrm' : 'straight'),
+      fallbackReason: firstArea?.fallbackReason
+        || (!normOsrm && settings.coverageMode === 'streets'
+          ? 'OSRM_URL no configurado; usando radio en línea recta'
+          : null),
       naps,
     };
   });

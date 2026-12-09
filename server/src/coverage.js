@@ -13,6 +13,18 @@ const clamp = (n, min, max) => Math.min(max, Math.max(min, n));
 const round1 = n => Math.round(n * 10) / 10;
 const round2 = n => Math.round(n * 100) / 100;
 
+export function normalizeOsrmUrl(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  let s = raw.trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1).trim();
+  }
+  if (!s) return null;
+  if (!/^https?:\/\//i.test(s)) s = `http://${s}`;
+  s = s.replace(/\/+(route|table|nearest)\/v1(?:\/.*)?$/i, '').replace(/\/+$/, '');
+  return s || null;
+}
+
 export function normalizeProjectSettings(raw = {}) {
   const num = (v, fb) => (Number.isFinite(Number(v)) ? Number(v) : fb);
   const maxDropDistanceM = Math.round(clamp(num(raw.maxDropDistanceM, DEFAULT_PROJECT_SETTINGS.maxDropDistanceM), 20, 2000));
@@ -269,52 +281,141 @@ function ringBbox(ring) {
 }
 
 // ==================== Helpers OSRM ====================
-export async function osrmTableDistances(origin, targets, { osrmUrl = process.env.OSRM_URL, fetchImpl = fetch, timeoutMs = 8000 } = {}) {
-  if (!osrmUrl || !targets.length) return null;
-  const base = osrmUrl.replace(/\/$/, '');
-  const all = [origin, ...targets];
-  const coords = all.map(p => `${p.lng},${p.lat}`).join(';');
+function safeOsrmDisplay(urlStr) {
+  if (!urlStr) return null;
   try {
-    const res = await fetchImpl(`${base}/table/v1/foot/${coords}?sources=0&annotations=distance`, {
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!res.ok) return null;
-    const data = await res.json();
-    if (data.code !== 'Ok' || !Array.isArray(data.distances?.[0])) return null;
-
-    const rawRow = data.distances[0];
-    const srcLoc = data.sources?.[0]?.location;
-    const sourceSnapM = srcLoc ? haversine(origin, { lat: srcLoc[1], lng: srcLoc[0] }) : 0;
-    const distances = [];
-    const destSnapsM = [];
-    const destLocations = [];
-    for (let i = 0; i < targets.length; i++) {
-      const d = rawRow[i + 1];
-      distances.push(d == null || !Number.isFinite(d) ? Infinity : d);
-      const loc = data.destinations?.[i + 1]?.location ?? null;
-      destLocations.push(loc);
-      destSnapsM.push(loc ? haversine(targets[i], { lat: loc[1], lng: loc[0] }) : Infinity);
-    }
-    return { ok: true, distances, sourceSnapM, destSnapsM, destLocations };
+    const u = new URL(urlStr);
+    return `${u.protocol}//${u.host}`;
   } catch {
-    return null;
+    return String(urlStr).slice(0, 120);
   }
 }
 
-export async function osrmStreetRoute(from, to, { osrmUrl = process.env.OSRM_URL, fetchImpl = fetch, timeoutMs = 5000 } = {}) {
-  if (!osrmUrl) return null;
-  const base = osrmUrl.replace(/\/$/, '');
+function describeFetchError(err, timeoutMs) {
+  const name = err?.name || '';
+  const code = err?.cause?.code || err?.code || '';
+  if (name === 'AbortError' || name === 'TimeoutError' || code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'UND_ERR_HEADERS_TIMEOUT') {
+    return `Timeout (${timeoutMs} ms)`;
+  }
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+    const host = err?.cause?.hostname || err?.hostname || '';
+    return host ? `DNS ${code} ${host}` : `DNS ${code}`;
+  }
+  if (code === 'ECONNREFUSED') {
+    return 'Conexión rechazada (ECONNREFUSED)';
+  }
+  const msg = code ? `${code}: ${err?.cause?.message || err?.message || ''}` : (err?.message || 'Error de red');
+  return String(msg).slice(0, 120);
+}
+
+export async function osrmTableDistances(
+  origin,
+  targets,
+  { osrmUrl = process.env.OSRM_URL, fetchImpl = fetch, timeoutMs = 8000, batchSize = 80, concurrency = 4, logger = null } = {},
+) {
+  const base = normalizeOsrmUrl(osrmUrl);
+  if (!base) return { ok: false, error: 'OSRM_URL no configurado' };
+  if (!targets.length) return { ok: true, distances: [], sourceSnapM: 0, destSnapsM: [], destLocations: [] };
+
+  try {
+    new URL(base);
+  } catch {
+    return { ok: false, error: 'OSRM_URL inválida' };
+  }
+
+  const effBatch = Math.max(1, Math.min(Number(batchSize) || 80, 500));
+  const effConc = Math.max(1, Math.min(Number(concurrency) || 4, 8));
+  const chunks = [];
+  for (let start = 0; start < targets.length; start += effBatch) {
+    chunks.push({ start, items: targets.slice(start, start + effBatch) });
+  }
+
+  const distances = new Array(targets.length).fill(Infinity);
+  const destSnapsM = new Array(targets.length).fill(Infinity);
+  const destLocations = new Array(targets.length).fill(null);
+  let sourceSnapM = 0;
+  let hasSourceSnap = false;
+  let firstFailure = null;
+  let nextChunkIdx = 0;
+
+  const worker = async () => {
+    for (;;) {
+      if (firstFailure) return;
+      const idx = nextChunkIdx++;
+      if (idx >= chunks.length) return;
+      const { start, items } = chunks[idx];
+      const all = [origin, ...items];
+      const coords = all.map(p => `${p.lng},${p.lat}`).join(';');
+      try {
+        const res = await fetchImpl(`${base}/table/v1/foot/${coords}?sources=0&annotations=distance`, {
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (!res.ok) {
+          const txt = await res.text().catch(() => '');
+          let parsed = null;
+          try { parsed = txt ? JSON.parse(txt) : null; } catch { /* ignore */ }
+          let errStr = `HTTP ${res.status}`;
+          if (parsed?.code) errStr += ` (${parsed.code})`;
+          else if (parsed?.message) errStr += `: ${String(parsed.message).slice(0, 80)}`;
+          logger?.warn?.({ osrmHost: safeOsrmDisplay(base), status: res.status, code: parsed?.code, detail: txt.slice(0, 160) }, 'OSRM /table error HTTP');
+          if (!firstFailure) firstFailure = { ok: false, error: errStr, status: res.status };
+          return;
+        }
+        const data = await res.json();
+        if (data?.code !== 'Ok' || !Array.isArray(data.distances?.[0])) {
+          const errStr = `OSRM ${data?.code || 'respuesta inválida'}${data?.message ? `: ${String(data.message).slice(0, 80)}` : ''}`;
+          logger?.warn?.({ osrmHost: safeOsrmDisplay(base), code: data?.code, message: data?.message }, 'OSRM /table código inesperado');
+          if (!firstFailure) firstFailure = { ok: false, error: errStr };
+          return;
+        }
+        const rawRow = data.distances[0];
+        const srcLoc = data.sources?.[0]?.location;
+        if (!hasSourceSnap && srcLoc) {
+          sourceSnapM = haversine(origin, { lat: srcLoc[1], lng: srcLoc[0] });
+          hasSourceSnap = true;
+        }
+        for (let i = 0; i < items.length; i++) {
+          const d = rawRow[i + 1];
+          distances[start + i] = d == null || !Number.isFinite(d) ? Infinity : d;
+          const loc = data.destinations?.[i + 1]?.location ?? null;
+          destLocations[start + i] = loc;
+          destSnapsM[start + i] = loc ? haversine(items[i], { lat: loc[1], lng: loc[0] }) : Infinity;
+        }
+      } catch (err) {
+        const errStr = describeFetchError(err, timeoutMs);
+        logger?.warn?.({ osrmHost: safeOsrmDisplay(base), error: errStr }, 'OSRM /table fallo de conexión');
+        if (!firstFailure) firstFailure = { ok: false, error: errStr };
+        return;
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(effConc, chunks.length) }, worker));
+  if (firstFailure) return firstFailure;
+  return { ok: true, distances, sourceSnapM, destSnapsM, destLocations };
+}
+
+export async function osrmStreetRoute(from, to, { osrmUrl = process.env.OSRM_URL, fetchImpl = fetch, timeoutMs = 5000, logger = null } = {}) {
+  const base = normalizeOsrmUrl(osrmUrl);
+  if (!base) return null;
   try {
     const res = await fetchImpl(
       `${base}/route/v1/foot/${from.lng},${from.lat};${to.lng},${to.lat}?overview=full&geometries=geojson`,
       { signal: AbortSignal.timeout(timeoutMs) },
     );
-    if (!res.ok) return null;
+    if (!res.ok) {
+      logger?.warn?.({ osrmHost: safeOsrmDisplay(base), status: res.status }, 'OSRM /route error HTTP');
+      return null;
+    }
     const data = await res.json();
     const r = data.routes?.[0];
-    if (data.code !== 'Ok' || !r) return null;
+    if (data.code !== 'Ok' || !r) {
+      logger?.warn?.({ osrmHost: safeOsrmDisplay(base), code: data?.code }, 'OSRM /route código inesperado');
+      return null;
+    }
     return { distance_m: r.distance, coordinates: r.geometry.coordinates };
-  } catch {
+  } catch (err) {
+    logger?.warn?.({ osrmHost: safeOsrmDisplay(base), error: describeFetchError(err, timeoutMs) }, 'OSRM /route fallo de conexión');
     return null;
   }
 }
@@ -349,7 +450,7 @@ export async function computeOsrmIsochrone(origin, maxStreetM, corridorWidthM, o
   const extentM = maxStreetM + corridorWidthM + 10;
   const { lats, lngs, grid, interiorPoints } = buildPaddedGridCoords(origin, extentM, 23);
   const tbl = await osrmTableDistances(origin, interiorPoints, opts);
-  if (!tbl) return null;
+  if (!tbl?.ok) return { ok: false, error: tbl?.error || 'sin respuesta' };
 
   const effStreetMax = Math.max(maxStreetM, 1);
   const effCorridor = Math.max(corridorWidthM, 1);
@@ -485,9 +586,10 @@ function poleSignature(poles) {
   return `${poles.length}:${sum}`;
 }
 
-export async function computePointCoverageArea({ origin, poles = [], settings: rawSettings, osrmUrl = process.env.OSRM_URL, fetchImpl = fetch }) {
+export async function computePointCoverageArea({ origin, poles = [], settings: rawSettings, osrmUrl = process.env.OSRM_URL, fetchImpl = fetch, logger = null }) {
   const settings = normalizeProjectSettings(rawSettings);
   const effectiveStreetM = Math.max(0, settings.maxDropDistanceM - settings.dropMarginM);
+  const normUrl = normalizeOsrmUrl(osrmUrl);
   const poleSig = settings.coverageMode === 'poles' ? poleSignature(poles) : 'none';
   const cacheKey = [
     origin.lat.toFixed(5),
@@ -498,7 +600,7 @@ export async function computePointCoverageArea({ origin, poles = [], settings: r
     settings.coverageMode,
     settings.poleMaxSpanM,
     poleSig,
-    osrmUrl ? '1' : '0',
+    normUrl ? '1' : '0',
   ].join(':');
 
   const cached = cacheGet(cacheKey);
@@ -509,14 +611,14 @@ export async function computePointCoverageArea({ origin, poles = [], settings: r
   let polygon = null;
 
   if (settings.coverageMode === 'streets') {
-    const iso = await computeOsrmIsochrone(origin, effectiveStreetM, settings.streetCorridorWidthM, { osrmUrl, fetchImpl });
+    const iso = await computeOsrmIsochrone(origin, effectiveStreetM, settings.streetCorridorWidthM, { osrmUrl: normUrl, fetchImpl, logger });
     if (iso?.ok) {
       methodUsed = 'osrm';
       polygon = iso.polygon;
     } else {
       methodUsed = 'straight';
-      fallbackReason = osrmUrl
-        ? 'OSRM no respondió; usando radio en línea recta'
+      fallbackReason = normUrl
+        ? `OSRM no respondió (${iso?.error || 'sin detalle'}); usando radio en línea recta`
         : 'OSRM_URL no configurado; usando radio en línea recta';
       polygon = computeCirclePolygon(origin.lat, origin.lng, Math.max(effectiveStreetM, 10));
     }
@@ -542,7 +644,10 @@ export async function computePointCoverageArea({ origin, poles = [], settings: r
     fallbackReason,
     polygon,
   };
-  cacheSet(cacheKey, result);
+  // No cachear fallbacks transitorios cuando OSRM está configurado pero no respondió
+  if (!(settings.coverageMode === 'streets' && normUrl && methodUsed !== 'osrm')) {
+    cacheSet(cacheKey, result);
+  }
   return result;
 }
 
@@ -554,9 +659,11 @@ export async function evaluateViability({
   osrmUrl = process.env.OSRM_URL,
   fetchImpl = fetch,
   includePolygon = true,
+  logger = null,
 }) {
   const settings = normalizeProjectSettings(rawSettings);
   const effectiveStreetM = Math.max(0, settings.maxDropDistanceM - settings.dropMarginM);
+  const normUrl = normalizeOsrmUrl(osrmUrl);
 
   let methodUsed = 'straight';
   let fallbackReason = null;
@@ -565,13 +672,13 @@ export async function evaluateViability({
 
   if (settings.coverageMode === 'streets') {
     if (candidates.length) {
-      tableRes = await osrmTableDistances(origin, candidates, { osrmUrl, fetchImpl });
+      tableRes = await osrmTableDistances(origin, candidates, { osrmUrl: normUrl, fetchImpl, logger });
       if (tableRes?.ok) {
         methodUsed = 'osrm';
       } else {
         methodUsed = 'straight';
-        fallbackReason = osrmUrl
-          ? 'OSRM no respondió; usando distancia en línea recta'
+        fallbackReason = normUrl
+          ? `OSRM no respondió (${tableRes?.error || 'sin detalle'}); usando distancia en línea recta`
           : 'OSRM_URL no configurado; usando distancia en línea recta';
       }
     }
@@ -649,7 +756,7 @@ export async function evaluateViability({
     if (best && !toFetch.includes(best)) toFetch.unshift(best);
     const snapAdd = tableRes?.sourceSnapM || 0;
     await Promise.all(toFetch.map(async c => {
-      const r = await osrmStreetRoute(origin, c, { osrmUrl, fetchImpl });
+      const r = await osrmStreetRoute(origin, c, { osrmUrl: normUrl, fetchImpl, logger });
       if (r?.coordinates?.length) {
         const coords = r.coordinates.slice();
         const first = coords[0];
@@ -683,7 +790,7 @@ export async function evaluateViability({
 
   let area = null;
   if (includePolygon) {
-    area = await computePointCoverageArea({ origin, poles, settings, osrmUrl, fetchImpl });
+    area = await computePointCoverageArea({ origin, poles, settings, osrmUrl: normUrl, fetchImpl, logger });
     if (!candidates.length) {
       methodUsed = area.methodUsed;
       fallbackReason = area.fallbackReason;
@@ -704,5 +811,121 @@ export async function evaluateViability({
     methodUsed,
     fallbackReason,
     polygon: area?.polygon ?? null,
+  };
+}
+
+function buildOsrmHint(err) {
+  if (!err) return 'OSRM operativo en /route y /table (perfil foot).';
+  if (/DNS|ENOTFOUND|EAI_AGAIN/i.test(err)) {
+    return 'No se pudo resolver el host interno de OSRM. En Easypanel suele ser http://PROYECTO_SERVICIO:5000 (mismo proyecto, sin dominio HTTPS).';
+  }
+  if (/ECONNREFUSED/i.test(err)) {
+    return 'El host respondió pero rechazó la conexión. Verifica que el contenedor OSRM esté corriendo (Running) en el puerto 5000.';
+  }
+  if (/Timeout/i.test(err)) {
+    return 'OSRM tardó demasiado en responder. Verifica que el contenedor tenga RAM suficiente o haya terminado de iniciar.';
+  }
+  if (/NoSegment|NoRoute/i.test(err)) {
+    return 'OSRM respondió, pero las coordenadas caen fuera del mapa (.osm.pbf) cargado en el servicio OSRM.';
+  }
+  if (/HTTP (404|502|503)/i.test(err)) {
+    return 'Error HTTP del servidor/proxy. Apunta OSRM_URL directo al puerto interno :5000 (http://PROYECTO_SERVICIO:5000).';
+  }
+  return 'Revisa los logs del contenedor OSRM y que OSRM_URL apunte a http://PROYECTO_SERVICIO:5000.';
+}
+
+export async function probeOsrmStatus({
+  osrmUrl = process.env.OSRM_URL,
+  origin = { lat: 10.1381, lng: -64.7079 },
+  fetchImpl = fetch,
+  timeoutMs = 5000,
+} = {}) {
+  const base = normalizeOsrmUrl(osrmUrl);
+  if (!base) {
+    return {
+      configured: false,
+      normalizedHost: null,
+      reachable: false,
+      latencyMs: null,
+      routeOk: false,
+      tableOk: false,
+      sampleDistanceM: null,
+      error: 'OSRM_URL no configurado',
+      hint: 'Define OSRM_URL en las variables de entorno (p. ej. http://PROYECTO_SERVICIO:5000).',
+    };
+  }
+
+  let parsedOk = true;
+  try {
+    new URL(base);
+  } catch {
+    parsedOk = false;
+  }
+  if (!parsedOk) {
+    return {
+      configured: true,
+      normalizedHost: safeOsrmDisplay(base),
+      reachable: false,
+      latencyMs: 0,
+      routeOk: false,
+      tableOk: false,
+      sampleDistanceM: null,
+      error: 'OSRM_URL inválida',
+      hint: 'Revisa el formato de OSRM_URL (usa http://HOST:5000 sin espacios ni comillas).',
+    };
+  }
+
+  const a = {
+    lat: Number.isFinite(Number(origin?.lat)) ? Number(origin.lat) : 10.1381,
+    lng: Number.isFinite(Number(origin?.lng)) ? Number(origin.lng) : -64.7079,
+  };
+  const b = { lat: a.lat + 0.0005, lng: a.lng + 0.0005 };
+
+  const t0 = Date.now();
+  let routeOk = false;
+  let routeErr = null;
+  let sampleDistanceM = null;
+  try {
+    const res = await fetchImpl(
+      `${base}/route/v1/foot/${a.lng},${a.lat};${b.lng},${b.lat}?overview=false`,
+      { signal: AbortSignal.timeout(timeoutMs) },
+    );
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      let body = null;
+      try { body = txt ? JSON.parse(txt) : null; } catch { /* ignore */ }
+      routeErr = `HTTP ${res.status}${body?.code ? ` (${body.code})` : ''}`;
+    } else {
+      const data = await res.json();
+      if (data?.code === 'Ok' && Array.isArray(data.routes) && data.routes.length > 0) {
+        routeOk = true;
+        if (Number.isFinite(data.routes[0].distance)) {
+          sampleDistanceM = round1(data.routes[0].distance);
+        }
+      } else {
+        routeErr = `OSRM ${data?.code || 'respuesta inválida'}${data?.message ? `: ${String(data.message).slice(0, 100)}` : ''}`;
+      }
+    }
+  } catch (err) {
+    routeErr = describeFetchError(err, timeoutMs);
+  }
+
+  const tbl = await osrmTableDistances(a, [b], { osrmUrl: base, fetchImpl, timeoutMs, batchSize: 80 });
+  const tableOk = Boolean(tbl?.ok);
+  const tableErr = tbl?.ok ? null : (tbl?.error || 'sin respuesta');
+
+  const latencyMs = Math.max(0, Date.now() - t0);
+  const reachable = routeOk && tableOk;
+  const error = reachable ? null : (routeErr || tableErr || 'OSRM no respondió');
+  return {
+    configured: true,
+    normalizedHost: safeOsrmDisplay(base),
+    reachable,
+    latencyMs,
+    routeOk,
+    tableOk,
+    sampleDistanceM,
+    error,
+    hint: buildOsrmHint(error),
   };
 }
