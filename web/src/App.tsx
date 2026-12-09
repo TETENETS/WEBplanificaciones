@@ -29,6 +29,7 @@ import {
   GeoMultiPolygon,
   NapCoverageArea,
   NetElement,
+  OsrmStatus,
   ProjectSettings,
 } from './api';
 
@@ -210,6 +211,9 @@ export default function App() {
   const [showAllNapCoverage, setShowAllNapCoverage] = useState(false);
   const [allNapsCoverage, setAllNapsCoverage] = useState<AllNapsCoverageResult | null>(null);
   const [allNapsLoading, setAllNapsLoading] = useState(false);
+  const [osrmStatus, setOsrmStatus] = useState<OsrmStatus | null>(null);
+  const [osrmChecking, setOsrmChecking] = useState(false);
+  const osrmAutoChecked = useRef(false);
   const [editing, setEditing] = useState<NetElement | null>(null);
   const [flash, setFlash] = useState<FlashlightResult | null>(null);
   const [editCable, setEditCable] = useState<Cable | null>(null);
@@ -253,6 +257,35 @@ export default function App() {
       setCoverageMode(s.coverageMode);
     }).catch(() => {});
   }, [reload]);
+
+  const checkOsrmStatus = useCallback(async () => {
+    setOsrmChecking(true);
+    try {
+      const res = await api.osrmStatus();
+      setOsrmStatus(res);
+    } catch (err) {
+      setOsrmStatus({
+        configured: Boolean(config.osrmConfigured),
+        normalizedHost: null,
+        reachable: false,
+        latencyMs: null,
+        routeOk: false,
+        tableOk: false,
+        sampleDistanceM: null,
+        error: (err as Error).message,
+        hint: 'No se pudo consultar el diagnóstico OSRM.',
+      });
+    } finally {
+      setOsrmChecking(false);
+    }
+  }, [config.osrmConfigured]);
+
+  useEffect(() => {
+    if (mode.kind === 'coverage' && config.osrmConfigured && !osrmAutoChecked.current) {
+      osrmAutoChecked.current = true;
+      void checkOsrmStatus();
+    }
+  }, [mode.kind, config.osrmConfigured, checkOsrmStatus]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1229,15 +1262,44 @@ export default function App() {
 
                     <div className="cov-summary-line">
                       <span>Recorrido máx. calle: <b>{Math.max(0, radius - dropMargin)} m</b></span>
-                      <span>
-                        {config.osrmConfigured
-                          ? '● OSRM activo'
-                          : coverageMode === 'streets'
+                      {config.osrmConfigured ? (
+                        <button
+                          type="button"
+                          onClick={() => void checkOsrmStatus()}
+                          title="Probar conexión OSRM"
+                          style={{
+                            border: 0,
+                            background: 'transparent',
+                            padding: 0,
+                            cursor: 'pointer',
+                            font: 'inherit',
+                            fontWeight: 600,
+                            color: osrmChecking
+                              ? '#64748b'
+                              : osrmStatus?.reachable
+                                ? '#15803d'
+                                : osrmStatus
+                                  ? '#b91c1c'
+                                  : '#475569',
+                          }}
+                        >
+                          {osrmChecking
+                            ? '○ Probando OSRM…'
+                            : osrmStatus?.reachable
+                              ? `● OSRM OK (${osrmStatus.latencyMs} ms)`
+                              : osrmStatus
+                                ? '● OSRM sin respuesta'
+                                : '○ OSRM configurado'}
+                        </button>
+                      ) : (
+                        <span>
+                          {coverageMode === 'streets'
                             ? '○ Sin OSRM (usa recta)'
                             : coverageMode === 'poles'
                               ? '● Red de postes'
                               : '● Línea recta'}
-                      </span>
+                        </span>
+                      )}
                     </div>
 
                     <div className="cov-actions-row">
@@ -1260,6 +1322,13 @@ export default function App() {
                       </button>
                     </div>
 
+                    {coverageMode === 'streets' && osrmStatus && !osrmStatus.reachable && !coverage?.result.fallbackReason && (
+                      <div className="result warn">
+                        <b>⚠ OSRM ({osrmStatus.normalizedHost || 'OSRM_URL'}):</b> {osrmStatus.error || 'Sin respuesta'}
+                        {osrmStatus.hint && <><br /><span className="muted">{osrmStatus.hint}</span></>}
+                      </div>
+                    )}
+
                     <p className="muted">
                       {coverageLoading
                         ? 'Calculando rutas por calles y área de luz…'
@@ -1269,7 +1338,12 @@ export default function App() {
                     {coverage && (
                       <>
                         {coverage.result.fallbackReason && (
-                          <div className="result warn">⚠ {coverage.result.fallbackReason}</div>
+                          <div className="result warn">
+                            ⚠ {coverage.result.fallbackReason}
+                            {coverageMode === 'streets' && osrmStatus && !osrmStatus.reachable && osrmStatus.hint && (
+                              <><br /><span className="muted">{osrmStatus.hint}</span></>
+                            )}
+                          </div>
                         )}
                         <div className={`result ${coverage.result.viable ? 'ok' : 'bad'}`}>
                           {coverage.result.viable

@@ -144,6 +144,18 @@ export interface AppConfig {
   osrmConfigured?: boolean;
 }
 
+export interface OsrmStatus {
+  configured: boolean;
+  normalizedHost: string | null;
+  reachable: boolean;
+  latencyMs: number | null;
+  routeOk: boolean;
+  tableOk: boolean;
+  sampleDistanceM: number | null;
+  error: string | null;
+  hint: string | null;
+}
+
 const BASE = '/api/v1';
 
 async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -186,6 +198,7 @@ export const api = {
   config: () => req<AppConfig>('GET', '/config'),
   settings: () => req<ProjectSettings>('GET', '/settings'),
   updateSettings: (p: Partial<Omit<ProjectSettings, 'osrmConfigured'>>) => req<ProjectSettings>('PATCH', '/settings', p),
+  osrmStatus: () => req<OsrmStatus>('GET', '/osrm/status'),
 
   async elements(): Promise<NetElement[]> {
     const fc = await req<FC<NetElement>>('GET', '/elements');

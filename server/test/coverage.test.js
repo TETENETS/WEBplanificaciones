@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 import {
   clearCoverageCache,
   computeOsrmIsochrone,
+  computePointCoverageArea,
   evaluateViability,
   marchingSquaresPolygons,
+  normalizeOsrmUrl,
+  probeOsrmStatus,
 } from '../src/coverage.js';
 
 const M_PER_DEG_LAT = 111320;
@@ -246,10 +249,140 @@ test('cuando OSRM no está configurado o falla, cae limpio a distancia en línea
     candidates: [nap],
     settings: { maxDropDistanceM: 150, dropMarginM: 20, coverageMode: 'streets' },
     osrmUrl: 'http://osrm.down:5000',
-    fetchImpl: async () => { throw new Error('ECONNREFUSED'); },
+    fetchImpl: async () => { throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }); },
     includePolygon: true,
   });
   assert.equal(resErr.methodUsed, 'straight');
-  assert.match(resErr.fallbackReason, /OSRM no respondió/i);
+  assert.match(resErr.fallbackReason, /OSRM no respondió.*ECONNREFUSED/i);
   assert.ok(resErr.polygon.coordinates.length >= 1);
+});
+
+test('normalizeOsrmUrl limpia espacios, comillas, protocolo ausente y rutas accidentales', () => {
+  assert.equal(normalizeOsrmUrl(''), null);
+  assert.equal(normalizeOsrmUrl('   '), null);
+  assert.equal(normalizeOsrmUrl(' "osrm:5000/" '), 'http://osrm:5000');
+  assert.equal(normalizeOsrmUrl("'http://tetenet_osrm:5000///'"), 'http://tetenet_osrm:5000');
+  assert.equal(normalizeOsrmUrl('https://osrm.miempresa.net/route/v1/foot/'), 'https://osrm.miempresa.net');
+  assert.equal(normalizeOsrmUrl('http://osrm:5000/table/v1/foot'), 'http://osrm:5000');
+});
+
+test('computeOsrmIsochrone divide /table en lotes <= 81 coordenadas y sigue excluyendo manzanas detrás de muro', async () => {
+  const origin = { lat: -34.601, lng: -58.379 };
+  const wallLat = origin.lat + 28 / M_PER_DEG_LAT;
+  const batchSizes = [];
+
+  const mockFetch = async (url) => {
+    const coordStr = url.split('/table/v1/foot/')[1].split('?')[0];
+    const pts = coordStr.split(';').map(pair => {
+      const [lng, lat] = pair.split(',').map(Number);
+      return { lat, lng };
+    });
+    batchSizes.push(pts.length);
+    const distances = [0];
+    const destinations = [{ location: [origin.lng, origin.lat] }];
+    for (let i = 1; i < pts.length; i++) {
+      const p = pts[i];
+      const dx = (p.lng - origin.lng) * mPerDegLng(origin.lat);
+      if (p.lat > wallLat) {
+        distances.push(240 + Math.abs(dx));
+        destinations.push({ location: [p.lng, wallLat + 15 / M_PER_DEG_LAT] });
+      } else {
+        distances.push(Math.abs(dx));
+        destinations.push({ location: [p.lng, origin.lat] });
+      }
+    }
+    return {
+      ok: true,
+      json: async () => ({
+        code: 'Ok',
+        distances: [distances],
+        sources: [{ location: [origin.lng, origin.lat] }],
+        destinations,
+      }),
+    };
+  };
+
+  const iso = await computeOsrmIsochrone(origin, 130, 18, {
+    osrmUrl: 'http://osrm.mock:5000',
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(iso.ok, true);
+  assert.ok(batchSizes.length > 1, 'se esperaba múltiples lotes para 529 puntos');
+  assert.ok(batchSizes.every(n => n <= 81), `tamaño máximo de lote superado: ${Math.max(...batchSizes)}`);
+  const maxPolyLat = Math.max(...iso.polygon.coordinates[0][0].map(c => c[1]));
+  assert.ok(maxPolyLat < wallLat + 5 / M_PER_DEG_LAT);
+});
+
+test('computePointCoverageArea no cachea fallbacks transitorios de OSRM y se recupera al volver OSRM', async () => {
+  const origin = { lat: 10.1381, lng: -64.7079 };
+  const failArea = await computePointCoverageArea({
+    origin,
+    settings: { maxDropDistanceM: 150, dropMarginM: 20, streetCorridorWidthM: 18, coverageMode: 'streets' },
+    osrmUrl: 'http://osrm.down:5000',
+    fetchImpl: async () => { throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }); },
+  });
+  assert.equal(failArea.methodUsed, 'straight');
+  assert.match(failArea.fallbackReason, /ECONNREFUSED/);
+
+  const okArea = await computePointCoverageArea({
+    origin,
+    settings: { maxDropDistanceM: 150, dropMarginM: 20, streetCorridorWidthM: 18, coverageMode: 'streets' },
+    osrmUrl: 'http://osrm.down:5000',
+    fetchImpl: async (url) => {
+      const coordStr = url.split('/table/v1/foot/')[1].split('?')[0];
+      const pts = coordStr.split(';').map(pair => pair.split(',').map(Number));
+      return {
+        ok: true,
+        json: async () => ({
+          code: 'Ok',
+          distances: [pts.map((_, i) => (i === 0 ? 0 : 40))],
+          sources: [{ location: [origin.lng, origin.lat] }],
+          destinations: pts.map(() => ({ location: [origin.lng, origin.lat] })),
+        }),
+      };
+    },
+  });
+  assert.equal(okArea.methodUsed, 'osrm');
+  assert.equal(okArea.fallbackReason, null);
+});
+
+test('probeOsrmStatus detecta conectividad real y genera pista ante ENOTFOUND', async () => {
+  const okProbe = await probeOsrmStatus({
+    osrmUrl: 'osrm:5000',
+    origin: { lat: 10.1381, lng: -64.7079 },
+    fetchImpl: async (url) => {
+      if (url.includes('/route/v1/foot/')) {
+        return { ok: true, json: async () => ({ code: 'Ok', routes: [{ distance: 78.4 }] }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          code: 'Ok',
+          distances: [[0, 78.4]],
+          sources: [{ location: [-64.7079, 10.1381] }],
+          destinations: [{ location: [-64.7079, 10.1381] }, { location: [-64.7074, 10.1386] }],
+        }),
+      };
+    },
+  });
+  assert.equal(okProbe.configured, true);
+  assert.equal(okProbe.normalizedHost, 'http://osrm:5000');
+  assert.equal(okProbe.reachable, true);
+  assert.equal(okProbe.routeOk, true);
+  assert.equal(okProbe.tableOk, true);
+  assert.equal(okProbe.sampleDistanceM, 78.4);
+
+  const dnsErrProbe = await probeOsrmStatus({
+    osrmUrl: 'http://mal-nombre:5000',
+    fetchImpl: async () => {
+      const err = new Error('fetch failed');
+      err.cause = Object.assign(new Error('getaddrinfo ENOTFOUND mal-nombre'), { code: 'ENOTFOUND', hostname: 'mal-nombre' });
+      throw err;
+    },
+  });
+  assert.equal(dnsErrProbe.configured, true);
+  assert.equal(dnsErrProbe.reachable, false);
+  assert.match(dnsErrProbe.error, /ENOTFOUND/);
+  assert.match(dnsErrProbe.hint, /Easypanel|PROYECTO_SERVICIO/i);
 });
