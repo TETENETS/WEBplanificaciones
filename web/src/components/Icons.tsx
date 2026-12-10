@@ -270,3 +270,13 @@ export function IconInventory({ className }: IconProps) {
   );
 }
 
+export function IconSidebar({ className }: IconProps) {
+  return (
+    <svg {...base} className={className}>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M9.5 4v16" />
+      <path d="M13 9h5M13 13h5M13 17h3" />
+    </svg>
+  );
+}
+

@@ -21,6 +21,7 @@ export interface Cable {
   to_element_id: number | null;
   status: ElementStatus | string;
   length_m: number;
+  slack_m?: number;
   properties: Record<string, unknown>;
   coordinates: [number, number][]; // [lng, lat]
 }
@@ -287,10 +288,10 @@ export const api = {
     const fc = await req<FC<Cable>>('GET', '/cables');
     return fc.features.map(f => ({ ...f.properties, coordinates: f.geometry.coordinates }));
   },
-  createCable: (c: { name: string; fiber_count: number; from_element_id: number; to_element_id: number; coordinates: [number, number][]; status?: string; properties?: Record<string, unknown> }) =>
+  createCable: (c: { name: string; fiber_count: number; from_element_id: number; to_element_id?: number | null; coordinates: [number, number][]; status?: string; properties?: Record<string, unknown> }) =>
     req<Cable>('POST', '/cables', c),
   deleteCable: (id: number) => req<void>('DELETE', `/cables/${id}`),
-  updateCable: (id: number, p: Partial<{ name: string; status: string; attenuation_db_km: number; from_element_id: number; to_element_id: number; properties: Record<string, unknown>; coordinates: [number, number][] }>) =>
+  updateCable: (id: number, p: Partial<{ name: string; status: string; attenuation_db_km: number; slack_m: number; from_element_id: number; to_element_id: number; properties: Record<string, unknown>; coordinates: [number, number][] }>) =>
     req<Cable>('PATCH', `/cables/${id}`, p),
   pointsToPoles: (id: number) => req<{ created: number }>('POST', `/cables/${id}/points-to-poles`),
   autoRoute: (from_element_id: number, to_element_id: number, max_span_m: number) =>

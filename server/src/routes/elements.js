@@ -1,4 +1,4 @@
-import { query } from '../db.js';
+import { query, tx } from '../db.js';
 
 export const ELEMENT_TYPES = ['NODO', 'CEO', 'CTO', 'POSTE', 'CAMARA', 'CLIENTE'];
 // diagram_items: contenido del diagrama lógico (equipos + splitters + conexiones). 0 = diagrama vacío.
@@ -71,19 +71,41 @@ export default async function elementsRoutes(app) {
 
   app.patch('/elements/:id', async (req, reply) => {
     const b = req.body || {};
-    const { rows } = await query(
-      `UPDATE elements SET
-         name = COALESCE($2, name),
-         status = COALESCE($3, status),
-         properties = COALESCE($4, properties),
-         geom = CASE WHEN $5::float8 IS NOT NULL AND $6::float8 IS NOT NULL
-                     THEN ST_SetSRID(ST_MakePoint($5, $6), 4326) ELSE geom END,
-         updated_at = now()
-       WHERE id=$1 RETURNING ${COLS}`,
-      [req.params.id, b.name ?? null, b.status ?? null, b.properties ?? null, b.lng ?? null, b.lat ?? null],
-    );
-    if (!rows[0]) return reply.code(404).send({ error: 'No encontrado' });
-    return rows[0];
+    const hasCoords = b.lng !== undefined && b.lng !== null && b.lat !== undefined && b.lat !== null
+      && Number.isFinite(Number(b.lng)) && Number.isFinite(Number(b.lat));
+    const lngVal = hasCoords ? Number(b.lng) : null;
+    const latVal = hasCoords ? Number(b.lat) : null;
+    const row = await tx(async (c) => {
+      const { rows } = await c.query(
+        `UPDATE elements SET
+           name = COALESCE($2, name),
+           status = COALESCE($3, status),
+           properties = COALESCE($4, properties),
+           geom = CASE WHEN $5::float8 IS NOT NULL AND $6::float8 IS NOT NULL
+                       THEN ST_SetSRID(ST_MakePoint($5, $6), 4326) ELSE geom END,
+           updated_at = now()
+         WHERE id=$1 RETURNING ${COLS}`,
+        [req.params.id, b.name ?? null, b.status ?? null, b.properties ?? null, lngVal, latVal],
+      );
+      if (!rows[0]) return null;
+      if (hasCoords) {
+        await c.query(
+          `UPDATE cables
+              SET geom = ST_SetPoint(geom, 0, ST_SetSRID(ST_MakePoint($2, $3), 4326))
+            WHERE from_element_id = $1 AND ST_NPoints(geom) >= 2`,
+          [req.params.id, lngVal, latVal],
+        );
+        await c.query(
+          `UPDATE cables
+              SET geom = ST_SetPoint(geom, ST_NPoints(geom) - 1, ST_SetSRID(ST_MakePoint($2, $3), 4326))
+            WHERE to_element_id = $1 AND ST_NPoints(geom) >= 2`,
+          [req.params.id, lngVal, latVal],
+        );
+      }
+      return rows[0];
+    });
+    if (!row) return reply.code(404).send({ error: 'No encontrado' });
+    return row;
   });
 
   app.delete('/elements/:id', async (req, reply) => {

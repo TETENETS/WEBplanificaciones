@@ -30,8 +30,8 @@ export default async function cablesRoutes(app) {
           name: { type: 'string', minLength: 1 },
           fiber_count: { type: 'integer', minimum: 1, maximum: 288 },
           fibers_per_tube: { type: 'integer', minimum: 1, maximum: 24 },
-          from_element_id: { type: 'integer' },
-          to_element_id: { type: 'integer' },
+          from_element_id: { type: ['integer', 'null'] },
+          to_element_id: { type: ['integer', 'null'] },
           status: { type: 'string' },
           attenuation_db_km: { type: 'number' },
           properties: { type: 'object' },
@@ -87,6 +87,7 @@ export default async function cablesRoutes(app) {
           name: { type: 'string', minLength: 1 },
           status: { type: 'string' },
           attenuation_db_km: { type: 'number' },
+          slack_m: { type: 'number', minimum: 0 },
           from_element_id: { type: 'integer' },
           to_element_id: { type: 'integer' },
           properties: { type: 'object' },
@@ -101,6 +102,7 @@ export default async function cablesRoutes(app) {
     if (b.name !== undefined) { args.push(b.name); sets.push(`name = $${args.length}`); }
     if (b.status !== undefined) { args.push(b.status); sets.push(`status = $${args.length}`); }
     if (b.attenuation_db_km !== undefined) { args.push(b.attenuation_db_km); sets.push(`attenuation_db_km = $${args.length}`); }
+    if (b.slack_m !== undefined) { args.push(b.slack_m); sets.push(`slack_m = $${args.length}`); }
     if (b.from_element_id !== undefined) { args.push(b.from_element_id); sets.push(`from_element_id = $${args.length}`); }
     if (b.to_element_id !== undefined) { args.push(b.to_element_id); sets.push(`to_element_id = $${args.length}`); }
     if (b.properties !== undefined) { args.push(b.properties); sets.push(`properties = $${args.length}`); }

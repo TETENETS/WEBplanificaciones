@@ -19,6 +19,7 @@ import {
   IconNapArea,
   IconPolesToggle,
   IconSelect,
+  IconSidebar,
   IconUnifilar,
 } from './Icons';
 
@@ -44,6 +45,8 @@ const SHORT_LABEL: Record<ElementType, string> = {
 interface TopToolbarProps {
   mode: Mode;
   onSwitchMode: (m: Mode) => void;
+  sidebarOpen: boolean;
+  onToggleSidebar: () => void;
   showPoles: boolean;
   onTogglePoles: () => void;
   poleCount: number;
@@ -65,6 +68,8 @@ interface TopToolbarProps {
 export default function TopToolbar({
   mode,
   onSwitchMode,
+  sidebarOpen,
+  onToggleSidebar,
   showPoles,
   onTogglePoles,
   poleCount,
@@ -128,18 +133,29 @@ export default function TopToolbar({
       </div>
 
       <div className="tb-scroll">
-        {/* Grupo 1: Selección */}
+        {/* Grupo 1: Selección y panel de elementos */}
         <div className="tb-group">
           <button
             id="tb-select"
             type="button"
             className={`tb-btn ${mode.kind === 'select' && !unifilarOpen ? 'active' : ''}`}
-            title="Seleccionar / Inspeccionar elementos (V)"
+            title="Seleccionar / Arrastrar elementos (V)"
             aria-pressed={mode.kind === 'select' && !unifilarOpen}
             onClick={() => onSwitchMode({ kind: 'select' })}
           >
             <IconSelect />
             <span className="tb-label tb-select-label">Seleccionar</span>
+          </button>
+          <button
+            id="tb-sidebar"
+            type="button"
+            className={`tb-btn ${sidebarOpen ? 'toggled' : ''}`}
+            title={sidebarOpen ? 'Ocultar lista de elementos del mapa (S)' : 'Mostrar lista de elementos del mapa (S)'}
+            aria-pressed={sidebarOpen}
+            onClick={onToggleSidebar}
+          >
+            <IconSidebar />
+            <span className="tb-label tb-select-label">Lista</span>
           </button>
         </div>
 
@@ -380,14 +396,16 @@ export default function TopToolbar({
                 <div className="legend-row"><span className="legend-chip planned" /> Gris punteado: No implantado (planificado)</div>
                 <div className="legend-row"><span className="legend-chip" style={{ background: '#15803d', borderColor: '#fff' }} /> Color sólido: Implantado en sitio</div>
                 <div className="legend-row"><span className="legend-chip empty" /> Gris sólido: implantado, diagrama vacío</div>
-                <div className="legend-row"><span className="legend-chip hint" /> Doble clic en nodo/caja: abre diagrama</div>
+                <div className="legend-row"><span className="legend-chip hint" /> Arrastra elemento para mover · Doble clic abre diagrama</div>
               </div>
               <div className="help-section">
                 <div className="help-title">Atajos de teclado</div>
                 <div className="shortcut-grid">
-                  <span>Seleccionar</span><kbd>V</kbd>
+                  <span>Seleccionar / mover</span><kbd>V</kbd>
+                  <span>Panel de elementos</span><kbd>S</kbd>
                   <span>Agregar Nodo … Cliente</span><kbd>1–6</kbd>
                   <span>Trazar / Editar cable</span><kbd>C / E</kbd>
+                  <span>Deshacer vértice</span><kbd>Ctrl+Z</kbd>
                   <span>Linterna / Viabilidad</span><kbd>L / F</kbd>
                   <span>Presupuesto óptico</span><kbd>B</kbd>
                   <span>Diagrama unifilar</span><kbd>U</kbd>

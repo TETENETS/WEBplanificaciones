@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ComponentProps, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   MapContainer,
   CircleMarker,
@@ -58,6 +58,7 @@ import BudgetPanel from './components/BudgetPanel';
 import ElementForm, { ElementFormValue } from './components/ElementForm';
 import InventoryModal from './components/InventoryModal';
 import BaseLayers from './components/BaseLayers';
+import MapSidebar from './components/MapSidebar';
 import TopToolbar, { Mode } from './components/TopToolbar';
 import UnifilarModal from './components/UnifilarModal';
 import {
@@ -73,6 +74,7 @@ import {
   IconFocus,
   IconImport,
   IconInventory,
+  IconSidebar,
   IconUnifilar,
 } from './components/Icons';
 
@@ -85,13 +87,111 @@ const ADD_KEYS: ElementType[] = ['NODO', 'CEO', 'CTO', 'POSTE', 'CAMARA', 'CLIEN
 
 const vertexIcon = L.divIcon({ className: '', html: '<div class="cable-vertex"></div>', iconSize: [14, 14], iconAnchor: [7, 7] });
 const vertexActiveIcon = L.divIcon({ className: '', html: '<div class="cable-vertex active"></div>', iconSize: [16, 16], iconAnchor: [8, 8] });
-const midIcon = L.divIcon({ className: '', html: '<div class="cable-mid"></div>', iconSize: [10, 10], iconAnchor: [5, 5] });
+const vertexAnchorIcon = L.divIcon({ className: '', html: '<div class="cable-vertex anchor"></div>', iconSize: [14, 14], iconAnchor: [7, 7] });
+const midIcon = L.divIcon({ className: '', html: '<div class="cable-mid">+</div>', iconSize: [14, 14], iconAnchor: [7, 7] });
+
+const pinIconCache = new Map<string, L.DivIcon>();
+function getElementPinIcon(
+  type: ElementType,
+  color: string,
+  radius: number,
+  planned: boolean,
+  dimmed: boolean,
+): L.DivIcon {
+  const key = `${type}|${color}|${radius}|${planned ? 1 : 0}|${dimmed ? 1 : 0}`;
+  const existing = pinIconCache.get(key);
+  if (existing) return existing;
+  const size = Math.max(10, radius * 2);
+  const cls = [
+    'map-pin',
+    `pin-${type.toLowerCase()}`,
+    planned ? 'planned' : '',
+    dimmed ? 'is-dimmed' : '',
+  ].filter(Boolean).join(' ');
+  const style = [
+    `background:${color}`,
+    dimmed ? 'opacity:0.45' : '',
+  ].filter(Boolean).join(';');
+  const icon = L.divIcon({
+    className: 'map-pin-wrap',
+    html: `<div class="${cls}" style="${style}"></div>`,
+    iconSize: [size, size],
+    iconAnchor: [size / 2, size / 2],
+  });
+  pinIconCache.set(key, icon);
+  return icon;
+}
 
 function distM(a: { lat: number; lng: number }, b: { lat: number; lng: number }) {
   const r = (d: number) => (d * Math.PI) / 180;
   const h = Math.sin(r(b.lat - a.lat) / 2) ** 2 +
     Math.cos(r(a.lat)) * Math.cos(r(b.lat)) * Math.sin(r(b.lng - a.lng) / 2) ** 2;
   return 2 * 6371008.8 * Math.asin(Math.sqrt(h));
+}
+
+function polylineLengthM(coords: [number, number][]): number {
+  let total = 0;
+  for (let i = 1; i < coords.length; i++) {
+    total += distM(
+      { lat: coords[i - 1][1], lng: coords[i - 1][0] },
+      { lat: coords[i][1], lng: coords[i][0] },
+    );
+  }
+  return total;
+}
+
+function effectiveCableCoords(
+  c: Cable,
+  dragPos: { id: number; lat: number; lng: number } | null,
+): [number, number][] {
+  if (!dragPos || !c.coordinates.length) return c.coordinates;
+  let coords: [number, number][] | null = null;
+  if (c.from_element_id === dragPos.id) {
+    coords = c.coordinates.slice();
+    coords[0] = [dragPos.lng, dragPos.lat];
+  }
+  if (c.to_element_id === dragPos.id) {
+    coords = (coords ?? c.coordinates).slice();
+    coords[coords.length - 1] = [dragPos.lng, dragPos.lat];
+  }
+  return coords ?? c.coordinates;
+}
+
+function MapFitBounds({ target }: { target: { bounds: LatLngBoundsExpression; ts: number } | null }) {
+  const map = useMap();
+  useEffect(() => {
+    if (!target) return;
+    map.fitBounds(target.bounds, { padding: [48, 48], maxZoom: 18, animate: true });
+  }, [target, map]);
+  return null;
+}
+
+function StableMarker({
+  lat,
+  lng,
+  eventHandlers,
+  ...rest
+}: Omit<ComponentProps<typeof Marker>, 'position' | 'eventHandlers'> & {
+  lat: number;
+  lng: number;
+  eventHandlers?: L.LeafletEventHandlerFnMap;
+}) {
+  const position = useMemo<[number, number]>(() => [lat, lng], [lat, lng]);
+  const handlersRef = useRef<L.LeafletEventHandlerFnMap | undefined>(eventHandlers);
+  handlersRef.current = eventHandlers;
+  const eventKey = eventHandlers ? Object.keys(eventHandlers).sort().join(',') : '';
+  const stableHandlers = useMemo<L.LeafletEventHandlerFnMap | undefined>(() => {
+    if (!eventKey) return undefined;
+    const out: Record<string, (ev: L.LeafletEvent) => void> = {};
+    for (const k of eventKey.split(',')) {
+      out[k] = (ev: L.LeafletEvent) => {
+        const fn = (handlersRef.current as Record<string, ((e: L.LeafletEvent) => void) | undefined> | undefined)?.[k];
+        if (fn) fn(ev);
+      };
+    }
+    return out as L.LeafletEventHandlerFnMap;
+  }, [eventKey]);
+  return <Marker position={position} eventHandlers={stableHandlers} {...rest} />;
 }
 
 function FitToData({ elements, mapCenter, loaded, configLoaded }: {
@@ -183,6 +283,17 @@ export default function App() {
   const [statusMinimized, setStatusMinimized] = useState<boolean>(() => {
     try { return !!JSON.parse(localStorage.getItem('fttx:main-ui') || '{}').statusMinimized; } catch { return false; }
   });
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('fttx:main-ui') || '{}');
+      return saved.sidebarOpen !== undefined ? Boolean(saved.sidebarOpen) : true;
+    } catch {
+      return true;
+    }
+  });
+  const [autoOpenDiagramOnAdd, setAutoOpenDiagramOnAdd] = useState<boolean>(() => {
+    try { return Boolean(JSON.parse(localStorage.getItem('fttx:main-ui') || '{}').autoOpenDiagramOnAdd); } catch { return false; }
+  });
   const [fitSeq, setFitSeq] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
@@ -219,11 +330,22 @@ export default function App() {
   const osrmAutoChecked = useRef(false);
   const [editing, setEditing] = useState<NetElement | null>(null);
   const [flash, setFlash] = useState<FlashlightResult | null>(null);
+  const [selectedCableIds, setSelectedCableIds] = useState<Set<number>>(() => new Set());
+  const [dragElementPos, setDragElementPos] = useState<{ id: number; lat: number; lng: number } | null>(null);
+  const suppressElClickUntilRef = useRef(0);
+  const suppressMidClickUntilRef = useRef(0);
   const [editCable, setEditCable] = useState<Cable | null>(null);
   const [editVertex, setEditVertex] = useState<number | null>(null);
+  const [editHistory, setEditHistory] = useState<[number, number][][]>([]);
+  const [draggingVertex, setDraggingVertex] = useState<{ idx: number; pos: [number, number] } | null>(null);
+  const [draggingMid, setDraggingMid] = useState<{ afterIdx: number; pos: [number, number] } | null>(null);
+  const [editSnapPoles, setEditSnapPoles] = useState(true);
+  const [editCableName, setEditCableName] = useState('');
+  const [editCableSlack, setEditCableSlack] = useState(0);
   const [showPoles, setShowPoles] = useState(true);
   const [cursorPos, setCursorPos] = useState<[number, number] | null>(null);
   const [focusTarget, setFocusTarget] = useState<{ lat: number; lng: number; ts: number } | null>(null);
+  const [focusBounds, setFocusBounds] = useState<{ bounds: LatLngBoundsExpression; ts: number } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const [importType, setImportType] = useState<'POSTE' | 'CLIENTE' | 'CTO'>('POSTE');
 
@@ -392,15 +514,24 @@ export default function App() {
     setGuide(null);
     setEditCable(null);
     setEditVertex(null);
+    setEditHistory([]);
+    setDraggingVertex(null);
+    setDraggingMid(null);
+    setDragElementPos(null);
     setDockCollapsed(false);
   }, []);
 
-  // Guardar estado de minimización de barras principales
+  // Guardar preferencias de interfaz en localStorage
   useEffect(() => {
     try {
-      localStorage.setItem('fttx:main-ui', JSON.stringify({ toolbarMinimized, statusMinimized }));
+      localStorage.setItem('fttx:main-ui', JSON.stringify({
+        toolbarMinimized,
+        statusMinimized,
+        sidebarOpen,
+        autoOpenDiagramOnAdd,
+      }));
     } catch {}
-  }, [toolbarMinimized, statusMinimized]);
+  }, [toolbarMinimized, statusMinimized, sidebarOpen, autoOpenDiagramOnAdd]);
 
   // Auto-cerrar notificaciones informativas después de 5 s
   useEffect(() => {
@@ -409,7 +540,107 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [info]);
 
-  // Atajos de teclado estilo FiberQ
+  const focusOnCoords = useCallback((coords: [number, number][]) => {
+    if (!coords.length) return;
+    let minLat = Infinity, maxLat = -Infinity, minLng = Infinity, maxLng = -Infinity;
+    for (const [lng, lat] of coords) {
+      if (lat < minLat) minLat = lat;
+      if (lat > maxLat) maxLat = lat;
+      if (lng < minLng) minLng = lng;
+      if (lng > maxLng) maxLng = lng;
+    }
+    if (minLat === maxLat && minLng === maxLng) {
+      setFocusTarget({ lat: minLat, lng: minLng, ts: Date.now() });
+    } else {
+      setFocusBounds({ bounds: [[minLat, minLng], [maxLat, maxLng]], ts: Date.now() });
+    }
+  }, []);
+
+  const fitSelectedCables = useCallback(() => {
+    const coords: [number, number][] = [];
+    for (const c of cables) {
+      if (selectedCableIds.has(c.id)) coords.push(...c.coordinates);
+    }
+    focusOnCoords(coords);
+  }, [cables, selectedCableIds, focusOnCoords]);
+
+  const startEditCable = useCallback((c: Cable) => {
+    setMode({ kind: 'editCable' });
+    setDraft(null);
+    setRoutePreview(null);
+    setNoPoles(null);
+    setDockCollapsed(false);
+    setEditCable(c);
+    setEditVertex(null);
+    setEditHistory([]);
+    setDraggingVertex(null);
+    setDraggingMid(null);
+    setEditCableName(c.name);
+    setEditCableSlack(Number(c.slack_m ?? 0));
+  }, []);
+
+  const snapCoordToPole = useCallback((coord: [number, number]): [number, number] => {
+    if (!editSnapPoles || !poles.length) return coord;
+    let best: NetElement | null = null;
+    let bestDist = SNAP_TO_POLE_M;
+    for (const p of poles) {
+      const d = distM(p, { lat: coord[1], lng: coord[0] });
+      if (d <= bestDist) {
+        best = p;
+        bestDist = d;
+      }
+    }
+    return best ? [best.lng, best.lat] : coord;
+  }, [editSnapPoles, poles]);
+
+  const liveEditCoords = useMemo<[number, number][]>(() => {
+    if (!editCable) return [];
+    let coords = editCable.coordinates.slice();
+    if (draggingVertex && draggingVertex.idx >= 0 && draggingVertex.idx < coords.length) {
+      coords[draggingVertex.idx] = draggingVertex.pos;
+    }
+    if (draggingMid && draggingMid.afterIdx >= 0 && draggingMid.afterIdx < coords.length - 1) {
+      coords = coords.slice();
+      coords.splice(draggingMid.afterIdx + 1, 0, draggingMid.pos);
+    }
+    return coords;
+  }, [editCable, draggingVertex, draggingMid]);
+
+  const undoCableEdit = useCallback(() => {
+    setEditHistory(h => {
+      if (!h.length) return h;
+      const prevCoords = h[h.length - 1];
+      setEditCable(c => (c ? { ...c, coordinates: prevCoords } : c));
+      setEditVertex(null);
+      setDraggingVertex(null);
+      setDraggingMid(null);
+      return h.slice(0, -1);
+    });
+  }, []);
+
+  const cancelCableEdit = useCallback(() => {
+    setEditCable(null);
+    setEditVertex(null);
+    setEditHistory([]);
+    setDraggingVertex(null);
+    setDraggingMid(null);
+  }, []);
+
+  const removeVertexAt = useCallback((idx: number) => {
+    if (!editCable || editCable.coordinates.length <= 2) return;
+    if (idx <= 0 || idx >= editCable.coordinates.length - 1) return;
+    setEditHistory(h => [...h.slice(-29), editCable.coordinates.map(pt => [...pt] as [number, number])]);
+    const coords = editCable.coordinates.slice();
+    coords.splice(idx, 1);
+    setEditCable({ ...editCable, coordinates: coords });
+    setEditVertex(cur => (cur == null ? null : cur === idx ? null : cur > idx ? cur - 1 : cur));
+  }, [editCable]);
+
+  const removeVertex = () => {
+    if (editVertex != null) removeVertexAt(editVertex);
+  };
+
+  // Atajos de teclado estilo FiberQ + Google Earth
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && inventoryOpen) {
@@ -417,7 +648,6 @@ export default function App() {
         return;
       }
       if (openBox || editing || unifilarOpen || inventoryOpen) return;
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       const inEditable = !!target && (
         target.tagName === 'INPUT' ||
@@ -425,20 +655,44 @@ export default function App() {
         target.tagName === 'SELECT' ||
         target.isContentEditable
       );
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'z' && !inEditable) {
+        if (mode.kind === 'editCable' && editCable) {
+          e.preventDefault();
+          undoCableEdit();
+          return;
+        }
+        if (mode.kind === 'cable' && !autoRoute && draft && draft.points.length > 1) {
+          e.preventDefault();
+          setDraft(d => (d && d.points.length > 1 ? { ...d, points: d.points.slice(0, -1) } : d));
+          return;
+        }
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === 'Escape') {
         if (inEditable) return;
         if (draft || routePreview || noPoles || editCable) {
           setDraft(null);
           setRoutePreview(null);
           setNoPoles(null);
-          setEditCable(null);
-          setEditVertex(null);
+          cancelCableEdit();
           return;
         }
         if (mode.kind !== 'select') switchMode({ kind: 'select' });
         return;
       }
       if (inEditable) return;
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (mode.kind === 'editCable' && editCable && editVertex != null && editVertex > 0 && editVertex < editCable.coordinates.length - 1) {
+          e.preventDefault();
+          removeVertexAt(editVertex);
+          return;
+        }
+        if (mode.kind === 'cable' && !autoRoute && draft && draft.points.length > 1) {
+          e.preventDefault();
+          setDraft(d => (d && d.points.length > 1 ? { ...d, points: d.points.slice(0, -1) } : d));
+          return;
+        }
+      }
       const key = e.key.toLowerCase();
       if (key === 'v') { switchMode({ kind: 'select' }); return; }
       if (key === 'c') { switchMode({ kind: 'cable' }); return; }
@@ -450,6 +704,7 @@ export default function App() {
       if (key === 'n') { setInventoryOpen(true); return; }
       if (key === 'i') { switchMode({ kind: 'poles' }); return; }
       if (key === 'm') { setToolbarMinimized(m => !m); return; }
+      if (key === 's') { setSidebarOpen(s => !s); return; }
       const idx = Number(e.key) - 1;
       if (idx >= 0 && idx < ADD_KEYS.length) {
         switchMode({ kind: 'add', type: ADD_KEYS[idx] });
@@ -457,50 +712,101 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [openBox, editing, unifilarOpen, inventoryOpen, draft, routePreview, noPoles, editCable, mode.kind, switchMode]);
+  }, [
+    openBox,
+    editing,
+    unifilarOpen,
+    inventoryOpen,
+    draft,
+    routePreview,
+    noPoles,
+    editCable,
+    editVertex,
+    autoRoute,
+    mode.kind,
+    switchMode,
+    undoCableEdit,
+    cancelCableEdit,
+    removeVertexAt,
+  ]);
 
   const onCableClick = (c: Cable) => {
     if (mode.kind !== 'editCable') return;
-    setEditCable(c);
-    setEditVertex(null);
+    startEditCable(c);
   };
 
   const moveVertex = (i: number, coord: [number, number]) => {
-    setEditCable(prev => prev ? { ...prev, coordinates: prev.coordinates.map((c, idx) => idx === i ? coord : c) } : prev);
+    if (!editCable) return;
+    setEditHistory(h => [...h.slice(-29), editCable.coordinates.map(pt => [...pt] as [number, number])]);
+    setEditCable({ ...editCable, coordinates: editCable.coordinates.map((c, idx) => (idx === i ? coord : c)) });
     setEditVertex(i);
   };
 
   const insertVertex = (i: number, coord: [number, number]) => {
-    setEditCable(prev => {
-      if (!prev) return prev;
-      const coords = prev.coordinates.slice();
-      coords.splice(i + 1, 0, coord);
-      return { ...prev, coordinates: coords };
-    });
+    if (!editCable) return;
+    setEditHistory(h => [...h.slice(-29), editCable.coordinates.map(pt => [...pt] as [number, number])]);
+    const coords = editCable.coordinates.slice();
+    coords.splice(i + 1, 0, coord);
+    setEditCable({ ...editCable, coordinates: coords });
     setEditVertex(i + 1);
-  };
-
-  const removeVertex = () => {
-    if (editVertex == null) return;
-    setEditCable(prev => {
-      if (!prev || prev.coordinates.length <= 2) return prev;
-      const coords = prev.coordinates.slice();
-      coords.splice(editVertex, 1);
-      return { ...prev, coordinates: coords };
-    });
-    setEditVertex(null);
   };
 
   const saveCableEdit = async () => {
     if (!editCable) return;
     try {
-      await api.updateCable(editCable.id, { coordinates: editCable.coordinates });
-      setEditCable(null);
-      setEditVertex(null);
+      const trimmedName = editCableName.trim();
+      await api.updateCable(editCable.id, {
+        coordinates: editCable.coordinates,
+        name: trimmedName && trimmedName !== editCable.name ? trimmedName : undefined,
+        slack_m: Math.max(0, Number(editCableSlack) || 0),
+      });
+      cancelCableEdit();
       await reload();
       setInfo('Cable actualizado');
     } catch (err) {
       fail(err);
+    }
+  };
+
+  const finishManualDraft = async () => {
+    if (!draft || draft.points.length < 2) return;
+    try {
+      const name = cableName.trim() || `FO-${fiberCount}-${draft.from.name}`;
+      await api.createCable({
+        name,
+        from_element_id: draft.from.id,
+        fiber_count: fiberCount,
+        coordinates: draft.points,
+        status: 'no_implantado',
+      });
+      setDraft(null);
+      setCableName('');
+      await reload();
+      setInfo('Cable trazado correctamente');
+    } catch (err) {
+      fail(err);
+    }
+  };
+
+  const moveElement = async (el: NetElement, lat: number, lng: number) => {
+    setElements(prev => prev.map(item => (item.id === el.id ? { ...item, lat, lng } : item)));
+    setCables(prev => prev.map(c => {
+      if (c.from_element_id !== el.id && c.to_element_id !== el.id) return c;
+      const coords = c.coordinates.map(pt => [...pt] as [number, number]);
+      if (coords.length) {
+        if (c.from_element_id === el.id) coords[0] = [lng, lat];
+        if (c.to_element_id === el.id) coords[coords.length - 1] = [lng, lat];
+      }
+      return { ...c, coordinates: coords, length_m: Math.round(polylineLengthM(coords) * 10) / 10 };
+    }));
+    setDragElementPos(null);
+    try {
+      await api.updateElement(el.id, { lat, lng });
+      await reload();
+      setInfo(`${el.name} movido`);
+    } catch (err) {
+      fail(err);
+      await reload();
     }
   };
 
@@ -543,7 +849,7 @@ export default function App() {
     }
   };
 
-  // Crea el elemento y, si tiene diagrama lógico, lo abre de inmediato para rellenarlo.
+  // Crea el elemento y opcionalmente abre su diagrama lógico.
   const createElementAt = async (type: ElementType, lat: number, lng: number, pole?: NetElement) => {
     const n = elements.filter(e => e.type === type).length + 1;
     const el = await api.createElement({
@@ -552,7 +858,13 @@ export default function App() {
       properties: pole ? { poste: pole.name } : {},
     });
     await reload();
-    if (HAS_DIAGRAM.includes(type)) setOpenBox({ ...el, diagram_items: 0 });
+    if (autoOpenDiagramOnAdd && HAS_DIAGRAM.includes(type)) {
+      setOpenBox({ ...el, diagram_items: 0 });
+    } else if (HAS_DIAGRAM.includes(type)) {
+      setInfo(`${el.name} creado · Arrastra para ajustar o doble clic para diagrama`);
+    } else {
+      setInfo(`${el.name} creado`);
+    }
   };
 
   const toggleElementImplanted = async (el: Pick<NetElement, 'id' | 'status'>) => {
@@ -801,6 +1113,8 @@ export default function App() {
         <TopToolbar
           mode={mode}
           onSwitchMode={switchMode}
+          sidebarOpen={sidebarOpen}
+          onToggleSidebar={() => setSidebarOpen(s => !s)}
           showPoles={showPoles}
           onTogglePoles={() => setShowPoles(s => !s)}
           poleCount={poles.length}
@@ -820,7 +1134,46 @@ export default function App() {
         />
       )}
 
-      <main className={`map-stage mode-${mode.kind}`}>
+      <main className={`map-stage mode-${mode.kind}${sidebarOpen ? ' has-sidebar' : ''}`}>
+        {sidebarOpen ? (
+          <MapSidebar
+            elements={elements}
+            cables={cables}
+            selectedCableIds={selectedCableIds}
+            activeEditCableId={editCable?.id ?? null}
+            onToggleCableSelect={id =>
+              setSelectedCableIds(prev => {
+                const next = new Set(prev);
+                if (next.has(id)) next.delete(id);
+                else next.add(id);
+                return next;
+              })
+            }
+            onSetSelectedCables={ids => setSelectedCableIds(new Set(ids))}
+            onFocusElement={el => setFocusTarget({ lat: el.lat, lng: el.lng, ts: Date.now() })}
+            onFocusCable={c => focusOnCoords(c.coordinates)}
+            onFitSelectedCables={fitSelectedCables}
+            onOpenDiagram={openDiagram}
+            onEditElement={el => setEditing(el)}
+            onToggleElementImplanted={el => void toggleElementImplanted(el)}
+            onEditCable={c => startEditCable(c)}
+            onToggleCableImplanted={c => void toggleCableImplanted(c)}
+            onClose={() => setSidebarOpen(false)}
+          />
+        ) : (
+          !showDock && (
+            <button
+              id="sidebar-expand-btn"
+              type="button"
+              className="sidebar-edge-toggle unifilar-no-print"
+              title="Mostrar panel de elementos y fibras (S)"
+              onClick={() => setSidebarOpen(true)}
+            >
+              <IconSidebar /> Elementos ({elements.length - poles.length} · {cables.length} FO)
+            </button>
+          )
+        )}
+
         <MapContainer
           zoomControl={false}
           center={config.mapCenter ?? DEFAULT_CENTER}
@@ -835,40 +1188,72 @@ export default function App() {
           <ClickHandler onClick={onMapClick} />
           <CursorTracker onMove={setCursorPos} />
           <MapFocus target={focusTarget} />
+          <MapFitBounds target={focusBounds} />
+
+          {/* halo cian de selección múltiple desde panel lateral */}
+          {cables.filter(c => selectedCableIds.has(c.id)).map(c => (
+            <Polyline
+              key={`sel-${c.id}`}
+              positions={effectiveCableCoords(c, dragElementPos).map(([lng, lat]) => [lat, lng])}
+              pathOptions={{ color: '#06b6d4', weight: 12, opacity: 0.48 }}
+              interactive={false}
+            />
+          ))}
 
           {/* halo de linterna debajo de los cables */}
           {cables.filter(c => litCables.has(c.id)).map(c => (
-            <Polyline key={`glow-${c.id}`} positions={c.coordinates.map(([lng, lat]) => [lat, lng])}
-              pathOptions={{ color: '#facc15', weight: 14, opacity: 0.55 }} interactive={false} />
+            <Polyline
+              key={`glow-${c.id}`}
+              positions={effectiveCableCoords(c, dragElementPos).map(([lng, lat]) => [lat, lng])}
+              pathOptions={{ color: '#facc15', weight: 14, opacity: 0.55 }}
+              interactive={false}
+            />
           ))}
 
           {cables.map(c => {
             const cableImplanted = isImplanted(c.status);
+            const coords = effectiveCableCoords(c, dragElementPos);
+            const liveLengthM = dragElementPos ? polylineLengthM(coords) : c.length_m;
             const cableStroke = editCable?.id === c.id
               ? '#f97316'
               : litCables.has(c.id)
                 ? '#eab308'
-                : !cableImplanted
-                  ? NO_IMPLANTED_COLOR
-                  : c.fiber_count >= 48
-                    ? '#1d4ed8'
-                    : '#0ea5e9';
+                : selectedCableIds.has(c.id)
+                  ? '#06b6d4'
+                  : !cableImplanted
+                    ? NO_IMPLANTED_COLOR
+                    : c.fiber_count >= 48
+                      ? '#1d4ed8'
+                      : '#0ea5e9';
             return (
-              <Polyline key={c.id} positions={c.coordinates.map(([lng, lat]) => [lat, lng])}
-                eventHandlers={{ click: () => onCableClick(c) }}
+              <Polyline
+                key={c.id}
+                positions={coords.map(([lng, lat]) => [lat, lng])}
+                eventHandlers={{
+                  click: () => onCableClick(c),
+                  dblclick: e => {
+                    if (mode.kind === 'select' || mode.kind === 'editCable') {
+                      e.originalEvent.stopPropagation();
+                      startEditCable(c);
+                    }
+                  },
+                }}
                 pathOptions={{
                   color: cableStroke,
-                  weight: editCable?.id === c.id ? 5 : c.fiber_count >= 48 ? 5 : c.fiber_count === 1 ? 2 : 3,
+                  weight: editCable?.id === c.id || selectedCableIds.has(c.id) ? 5 : c.fiber_count >= 48 ? 5 : c.fiber_count === 1 ? 2 : 3,
                   dashArray: !cableImplanted && editCable?.id !== c.id ? '6 4' : undefined,
-                  opacity: flash && !litCables.has(c.id) ? 0.35 : !cableImplanted ? 0.75 : 1,
+                  opacity: editCable?.id === c.id ? 0.25 : flash && !litCables.has(c.id) ? 0.35 : !cableImplanted ? 0.75 : 1,
                 }}>
                 <Tooltip sticky>
-                  {c.name} · {c.fiber_count} FO · {Math.round(c.length_m)} m
+                  {c.name} · {c.fiber_count} FO · {Math.round(liveLengthM)} m
+                  {c.slack_m ? ` (+${c.slack_m} m res.)` : ''}
                   {!cableImplanted && ' (no implantado)'}
                 </Tooltip>
                 {mode.kind === 'select' && (
                   <Popup>
-                    <b>{c.name}</b><br />{c.fiber_count} hilos · {Math.round(c.length_m)} m · <b>{cableImplanted ? 'Implantado' : 'No implantado'}</b><br />
+                    <b>{c.name}</b><br />
+                    {c.fiber_count} hilos · {Math.round(c.length_m)} m
+                    {c.slack_m ? ` (+${c.slack_m} m reserva)` : ''} · <b>{cableImplanted ? 'Implantado' : 'No implantado'}</b><br />
                     {elementById.get(c.from_element_id ?? -1)?.name} → {elementById.get(c.to_element_id ?? -1)?.name}<br />
                     {Array.isArray(c.properties?.postes) && <>Postes: {(c.properties.postes as string[]).join(', ')}<br /></>}
                     <div className="popup-actions">
@@ -881,6 +1266,7 @@ export default function App() {
                         <span className="implant-switch"><span className="implant-knob" /></span>
                         <span>{cableImplanted ? 'Implantado' : 'No implantado'}</span>
                       </button>
+                      <button type="button" onClick={() => startEditCable(c)}>Editar trazado</button>
                       <button onClick={() => { void api.pointsToPoles(c.id).then(r => { setInfo(`Postes creados: ${r.created}`); reload(); }).catch(fail); }}>Crear postes desde puntos</button>
                       <button className="danger" onClick={() => remove(() => api.deleteCable(c.id))}>Eliminar cable</button>
                     </div>
@@ -892,26 +1278,103 @@ export default function App() {
 
           {editCable && (
             <>
-              <Polyline positions={editCable.coordinates.map(([lng, lat]) => [lat, lng])}
-                pathOptions={{ color: '#f97316', weight: 5, dashArray: '6 6' }} interactive={false} />
+              <Polyline
+                positions={liveEditCoords.map(([lng, lat]) => [lat, lng])}
+                pathOptions={{ color: '#f97316', weight: 5, dashArray: '6 6' }}
+                interactive={false}
+              />
               {editCable.coordinates.slice(0, -1).map((c, i) => {
                 const n = editCable.coordinates[i + 1];
                 const mid: [number, number] = [(c[0] + n[0]) / 2, (c[1] + n[1]) / 2];
-                return <Marker key={`mid-${i}`} position={[mid[1], mid[0]]} icon={midIcon}
-                  eventHandlers={{ click: () => insertVertex(i, mid) }} />;
+                return (
+                  <StableMarker
+                    key={`mid-${i}-${editCable.coordinates.length}`}
+                    lat={mid[1]}
+                    lng={mid[0]}
+                    icon={midIcon}
+                    draggable
+                    eventHandlers={{
+                      click: () => {
+                        if (Date.now() < suppressMidClickUntilRef.current) return;
+                        insertVertex(i, mid);
+                      },
+                      dragstart: () => setDraggingMid({ afterIdx: i, pos: mid }),
+                      drag: e => {
+                        const ll = (e.target as unknown as L.Marker).getLatLng();
+                        setDraggingMid({ afterIdx: i, pos: snapCoordToPole([ll.lng, ll.lat]) });
+                      },
+                      dragend: e => {
+                        suppressMidClickUntilRef.current = Date.now() + 250;
+                        const ll = (e.target as unknown as L.Marker).getLatLng();
+                        setDraggingMid(null);
+                        insertVertex(i, snapCoordToPole([ll.lng, ll.lat]));
+                      },
+                    }}
+                  />
+                );
               })}
-              {editCable.coordinates.map((c, i) => (
-                <Marker key={`v-${i}`} position={[c[1], c[0]]} icon={editVertex === i ? vertexActiveIcon : vertexIcon}
-                  draggable
-                  eventHandlers={{
-                    click: () => setEditVertex(i),
-                    dragend: (e) => { const m = e.target as unknown as L.Marker; const ll = m.getLatLng(); moveVertex(i, [ll.lng, ll.lat]); },
-                  }} />
-              ))}
+              {editCable.coordinates.map((c, i) => {
+                const isEnd = i === 0 || i === editCable.coordinates.length - 1;
+                const icon = isEnd ? vertexAnchorIcon : editVertex === i ? vertexActiveIcon : vertexIcon;
+                return (
+                  <StableMarker
+                    key={`v-${i}`}
+                    lat={c[1]}
+                    lng={c[0]}
+                    icon={icon}
+                    draggable
+                    eventHandlers={{
+                      click: () => setEditVertex(i),
+                      dragstart: () => {
+                        setDraggingVertex({ idx: i, pos: c });
+                      },
+                      drag: e => {
+                        const ll = (e.target as unknown as L.Marker).getLatLng();
+                        setDraggingVertex({ idx: i, pos: snapCoordToPole([ll.lng, ll.lat]) });
+                      },
+                      dragend: e => {
+                        const ll = (e.target as unknown as L.Marker).getLatLng();
+                        setDraggingVertex(null);
+                        moveVertex(i, snapCoordToPole([ll.lng, ll.lat]));
+                      },
+                      contextmenu: e => {
+                        e.originalEvent.preventDefault();
+                        e.originalEvent.stopPropagation();
+                        if (!isEnd) removeVertexAt(i);
+                      },
+                      dblclick: e => {
+                        e.originalEvent.stopPropagation();
+                        if (!isEnd) removeVertexAt(i);
+                      },
+                    }}
+                  />
+                );
+              })}
             </>
           )}
 
-          {draft && <Polyline positions={draft.points.map(([lng, lat]) => [lat, lng])} pathOptions={{ color: '#f97316', dashArray: '6 6' }} />}
+          {draft && (
+            <>
+              <Polyline
+                positions={(
+                  !autoRoute && cursorPos
+                    ? [...draft.points, [cursorPos[1], cursorPos[0]] as [number, number]]
+                    : draft.points
+                ).map(([lng, lat]) => [lat, lng] as [number, number])}
+                pathOptions={{ color: '#f97316', weight: 4, dashArray: '6 6' }}
+                interactive={false}
+              />
+              {!autoRoute && draft.points.map((pt, idx) => (
+                <CircleMarker
+                  key={`draft-pt-${idx}`}
+                  center={[pt[1], pt[0]]}
+                  radius={idx === 0 ? 5 : 4}
+                  pathOptions={{ color: '#fff', weight: 2, fillColor: '#f97316', fillOpacity: 1 }}
+                  interactive={false}
+                />
+              ))}
+            </>
+          )}
           {(guide || routePreview || noPoles) && (
             <Polyline
               positions={guide ?? (routePreview ? routePreview.route.reference_coordinates : noPoles!.reference)
@@ -927,24 +1390,49 @@ export default function App() {
             const color = elementColor(el);
             const implanted = isImplanted(el.status);
             const planned = !implanted;
+            const radius = TYPE_STYLE[el.type]?.radius ?? 5;
+            const dimmed = Boolean(flash && !flash.keyPoints.some(k => k.element_id === el.id));
             return (
-              <CircleMarker key={el.id} center={[el.lat, el.lng]} radius={TYPE_STYLE[el.type]?.radius ?? 5}
-                pathOptions={{
-                  color: planned ? '#475569' : '#fff',
-                  weight: 2,
-                  dashArray: planned ? '3 2' : undefined,
-                  fillColor: color,
-                  fillOpacity: flash && !flash.keyPoints.some(k => k.element_id === el.id) ? 0.45 : planned ? 0.72 : 1,
-                }}
+              <StableMarker
+                key={`${el.id}-${mode.kind === 'select' ? 'drag' : 'static'}`}
+                lat={el.lat}
+                lng={el.lng}
+                icon={getElementPinIcon(el.type, color, radius, planned, dimmed)}
+                draggable={mode.kind === 'select'}
                 eventHandlers={{
-                  click: e => { e.originalEvent.stopPropagation(); onElementClick(el); },
-                  dblclick: e => { e.originalEvent.stopPropagation(); e.target.closePopup(); openDiagram(el); },
+                  click: e => {
+                    e.originalEvent.stopPropagation();
+                    if (Date.now() < suppressElClickUntilRef.current) {
+                      e.target.closePopup();
+                      return;
+                    }
+                    onElementClick(el);
+                  },
+                  dblclick: e => {
+                    e.originalEvent.stopPropagation();
+                    e.target.closePopup();
+                    openDiagram(el);
+                  },
+                  dragstart: e => {
+                    e.target.closePopup();
+                    setDragElementPos({ id: el.id, lat: el.lat, lng: el.lng });
+                  },
+                  drag: e => {
+                    const ll = (e.target as unknown as L.Marker).getLatLng();
+                    setDragElementPos({ id: el.id, lat: ll.lat, lng: ll.lng });
+                  },
+                  dragend: e => {
+                    suppressElClickUntilRef.current = Date.now() + 260;
+                    const ll = (e.target as unknown as L.Marker).getLatLng();
+                    void moveElement(el, ll.lat, ll.lng);
+                  },
                 }}
-                bubblingMouseEvents={false}>
-                <Tooltip direction="top">
+              >
+                <Tooltip direction="top" offset={[0, -(radius + 2)]}>
                   {el.name}
                   {planned ? ' (no implantado)' : ''}
                   {isEmptyDiagram(el) && ' (diagrama vacío)'}
+                  {mode.kind === 'select' && ' · Arrastra para mover'}
                 </Tooltip>
                 {mode.kind === 'select' && (
                   <Popup>
@@ -994,7 +1482,7 @@ export default function App() {
                     </div>
                   </Popup>
                 )}
-              </CircleMarker>
+              </StableMarker>
             );
           })}
 
@@ -1164,8 +1652,17 @@ export default function App() {
             <span className="mode-pill-text">
               <b>{TYPE_STYLE[mode.type].label}</b> · Clic en el mapa para ubicar
               {mode.type !== 'POSTE' && ` (≤ ${SNAP_TO_POLE_M} m ajusta a poste)`}
-              {HAS_DIAGRAM.includes(mode.type) && ' · Abre diagrama'}
             </span>
+            {HAS_DIAGRAM.includes(mode.type) && (
+              <label className="mode-pill-check">
+                <input
+                  type="checkbox"
+                  checked={autoOpenDiagramOnAdd}
+                  onChange={e => setAutoOpenDiagramOnAdd(e.target.checked)}
+                />
+                Abrir diagrama al crear
+              </label>
+            )}
             <button type="button" className="mode-pill-done" onClick={() => switchMode({ kind: 'select' })}>
               Listo (Esc)
             </button>
@@ -1264,14 +1761,37 @@ export default function App() {
                         </div>
                       </div>
                     ) : (
-                      <p className="muted">{draft
-                        ? autoRoute
-                          ? `Origen: ${draft.from.name}. Haz clic en el elemento de destino.`
-                          : `Origen: ${draft.from.name}. Haz clic en el mapa para agregar vértices y en el elemento destino para terminar.`
-                        : 'Haz clic en el elemento de origen.'}
-                        {autoRoute && ' El sistema busca la ruta más corta por postes.'}</p>
+                      <>
+                        <p className="muted">
+                          {draft
+                            ? autoRoute
+                              ? `Origen: ${draft.from.name}. Haz clic en el elemento de destino.`
+                              : `Origen: ${draft.from.name} · Distancia: ${polylineLengthM(
+                                  cursorPos ? [...draft.points, [cursorPos[1], cursorPos[0]]] : draft.points
+                                ).toFixed(1)} m (${draft.points.length} pts). Clic en mapa para añadir vértices, en el elemento destino o "Finalizar aquí".`
+                            : 'Haz clic en el elemento de origen.'}
+                          {autoRoute && ' El sistema busca la ruta más corta por postes.'}
+                        </p>
+                        {draft && (
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+                            {!autoRoute && draft.points.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => setDraft(d => (d && d.points.length > 1 ? { ...d, points: d.points.slice(0, -1) } : d))}
+                              >
+                                ↩ Quitar último
+                              </button>
+                            )}
+                            {!autoRoute && draft.points.length >= 2 && (
+                              <button type="button" className="primary" onClick={() => { void finishManualDraft(); }}>
+                                Finalizar aquí
+                              </button>
+                            )}
+                            <button type="button" onClick={() => setDraft(null)}>Cancelar trazado</button>
+                          </div>
+                        )}
+                      </>
                     )}
-                    {draft && <button onClick={() => setDraft(null)}>Cancelar trazado</button>}
                   </>
                 )}
 
@@ -1490,18 +2010,52 @@ export default function App() {
 
                 {mode.kind === 'editCable' && (
                   <>
-                    <p className="muted">Haz clic en un cable para editarlo. Arrastra los <b>puntos naranjas</b> para moverlos y haz clic en los <b>puntos blancos</b> para insertar vértices.</p>
+                    <p className="muted">
+                      Arrastra los <b>puntos naranjas</b> para mover vértices o los <b>blancos (+)</b> para curvar la ruta.
+                      Clic derecho o doble clic en un vértice intermedio lo borra.
+                    </p>
                     {editCable ? (
-                      <div className="result ok">
-                        <b>{editCable.name}</b> · {editCable.coordinates.length} vértices
+                      <div className="budget">
+                        <div className="budget-grid">
+                          <label>Nombre
+                            <input value={editCableName} onChange={e => setEditCableName(e.target.value)} />
+                          </label>
+                          <label>Reserva (m)
+                            <input
+                              type="number"
+                              min={0}
+                              step={1}
+                              value={editCableSlack}
+                              onChange={e => setEditCableSlack(Math.max(0, Number(e.target.value) || 0))}
+                            />
+                          </label>
+                        </div>
+                        <label className="check">
+                          <input type="checkbox" checked={editSnapPoles} onChange={e => setEditSnapPoles(e.target.checked)} />
+                          Ajustar vértices a postes (≤ 12 m)
+                        </label>
+                        <div className="result ok">
+                          <b>{editCableName || editCable.name}</b> · {liveEditCoords.length} vértices · <b>{Math.round(polylineLengthM(liveEditCoords))} m</b>
+                          {editCableSlack > 0 && ` (+${editCableSlack} m res.)`}
+                        </div>
                         <div className="row">
-                          <button className="primary" onClick={saveCableEdit}>Guardar</button>
-                          <button disabled={editVertex == null} onClick={removeVertex}>Quitar vértice</button>
-                          <button onClick={() => { setEditCable(null); setEditVertex(null); }}>Cancelar</button>
+                          <button type="button" className="primary" onClick={() => void saveCableEdit()}>Guardar</button>
+                          <button type="button" disabled={!editHistory.length} title="Deshacer (Ctrl+Z)" onClick={undoCableEdit}>
+                            ↩ Deshacer
+                          </button>
+                          <button
+                            type="button"
+                            disabled={editVertex == null || editVertex === 0 || editVertex === editCable.coordinates.length - 1}
+                            title="Quitar vértice seleccionado (Supr)"
+                            onClick={removeVertex}
+                          >
+                            Quitar vértice
+                          </button>
+                          <button type="button" onClick={cancelCableEdit}>Cancelar</button>
                         </div>
                       </div>
                     ) : (
-                      <p className="muted">Ningún cable seleccionado.</p>
+                      <p className="muted">Haz clic o doble clic sobre cualquier cable en el mapa, o pulsa ✎ en el panel izquierdo.</p>
                     )}
                   </>
                 )}
