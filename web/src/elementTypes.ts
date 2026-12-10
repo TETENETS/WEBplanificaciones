@@ -11,15 +11,21 @@ export const TYPE_STYLE: Record<ElementType, { color: string; label: string; rad
 
 /** Color para elementos con el diagrama lógico vacío */
 export const NO_DATA_COLOR = '#a8a29e';
+/** Tono gris apagado para elementos planificados / no implantados */
+export const NO_IMPLANTED_COLOR = '#94a3b8';
+
+export function isImplanted(status?: string | null): boolean {
+  return status === 'implantado' || status === 'certificado';
+}
 
 /** Elementos que tienen diagrama interno */
 export const HAS_DIAGRAM: ElementType[] = ['NODO', 'CEO', 'CTO', 'CLIENTE'];
 
 export const STATUSES: { value: string; label: string }[] = [
-  { value: 'proyecto', label: 'En proyecto' },
   { value: 'no_implantado', label: 'No implantado' },
   { value: 'implantado', label: 'Implantado' },
   { value: 'certificado', label: 'Certificado' },
+  { value: 'proyecto', label: 'En proyecto' },
 ];
 
 export interface Field {
@@ -87,5 +93,6 @@ export function isEmptyDiagram(el: Pick<NetElement, 'type' | 'diagram_items'>): 
 }
 
 export function elementColor(el: NetElement): string {
+  if (!isImplanted(el.status)) return NO_IMPLANTED_COLOR;
   return isEmptyDiagram(el) ? NO_DATA_COLOR : TYPE_STYLE[el.type]?.color ?? '#334155';
 }

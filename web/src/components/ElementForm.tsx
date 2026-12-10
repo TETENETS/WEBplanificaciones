@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { ElementType } from '../api';
-import { FIELDS, STATUSES, TYPE_STYLE } from '../elementTypes';
+import { FIELDS, isImplanted, STATUSES, TYPE_STYLE } from '../elementTypes';
 
 export interface ElementFormValue {
   name: string;
@@ -26,6 +26,7 @@ export default function ElementForm({
   const [v, setV] = useState<ElementFormValue>(initial);
   const [busy, setBusy] = useState(false);
   const set = (k: string, val: string) => setV(s => ({ ...s, properties: { ...s.properties, [k]: val } }));
+  const implanted = isImplanted(v.status);
 
   const save = async (withData: boolean) => {
     setBusy(true);
@@ -40,8 +41,18 @@ export default function ElementForm({
     <div className="modal-backdrop" onClick={onCancel}>
       <form className="modal form-modal" onClick={e => e.stopPropagation()}
         onSubmit={e => { e.preventDefault(); save(true); }}>
-        <header>
+        <header style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
           <h3><span className="dot" style={{ background: TYPE_STYLE[type].color }} /> {title}</h3>
+          <button
+            type="button"
+            className={`implant-toggle ${implanted ? 'on' : 'off'}`}
+            aria-pressed={implanted}
+            title="Alternar entre Implantado (instalado) y No implantado (planificado)"
+            onClick={() => setV(s => ({ ...s, status: isImplanted(s.status) ? 'no_implantado' : 'implantado' }))}
+          >
+            <span className="implant-switch"><span className="implant-knob" /></span>
+            <span>{implanted ? 'Implantado' : 'No implantado'}</span>
+          </button>
         </header>
         <div className="form-body">
           {note && <p className="hint-inline">{note}</p>}

@@ -260,3 +260,13 @@ export function IconNapArea({ className }: IconProps) {
   );
 }
 
+export function IconInventory({ className }: IconProps) {
+  return (
+    <svg {...base} className={className}>
+      <rect x="5" y="4" width="14" height="17" rx="2" />
+      <path d="M9 4V2.8a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1V4" />
+      <path d="M9 10h6M9 14h6M9 18h4" />
+    </svg>
+  );
+}
+

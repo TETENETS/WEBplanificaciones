@@ -19,6 +19,7 @@ export interface Cable {
   fiber_count: number;
   from_element_id: number | null;
   to_element_id: number | null;
+  status: ElementStatus | string;
   length_m: number;
   properties: Record<string, unknown>;
   coordinates: [number, number][]; // [lng, lat]
@@ -156,6 +157,76 @@ export interface OsrmStatus {
   hint: string | null;
 }
 
+export type InventoryScope = 'all' | 'no_implantado' | 'implantado';
+
+export interface InventoryItem {
+  key: string;
+  category: string;
+  item: string;
+  spec: string;
+  unit: string;
+  totalNetwork: number;
+  implanted: number;
+  planned: number;
+  quantity: number;
+  deducted: number;
+  net: number;
+  detail: string;
+}
+
+export interface InventoryBucket {
+  gross: number;
+  deducted: number;
+  net: number;
+}
+
+export interface InventorySummary {
+  naps: InventoryBucket;
+  splitters: InventoryBucket;
+  fiberMeters: InventoryBucket;
+  fusions: InventoryBucket;
+  connectors: InventoryBucket;
+  ceos: InventoryBucket;
+  poles: InventoryBucket;
+  elementsCount: { total: number; implanted: number; planned: number };
+  cablesCount: { total: number; implanted: number; planned: number };
+}
+
+export interface InventoryElementRow {
+  id: number;
+  type: ElementType;
+  name: string;
+  status: string;
+  implanted: boolean;
+  splittersCount: number;
+  fusionsCount: number;
+  connectorsCount: number;
+  equipmentCount: number;
+}
+
+export interface InventoryCableRow {
+  id: number;
+  name: string;
+  fiber_count: number;
+  length_m: number;
+  slack_m: number;
+  total_m: number;
+  status: string;
+  implanted: boolean;
+  from_name: string | null;
+  to_name: string | null;
+}
+
+export interface InventoryResult {
+  scope: InventoryScope;
+  generatedAt: string;
+  summary: InventorySummary;
+  items: InventoryItem[];
+  stock: Record<string, number>;
+  elements: InventoryElementRow[];
+  cables: InventoryCableRow[];
+}
+
 const BASE = '/api/v1';
 
 async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -199,6 +270,8 @@ export const api = {
   settings: () => req<ProjectSettings>('GET', '/settings'),
   updateSettings: (p: Partial<Omit<ProjectSettings, 'osrmConfigured'>>) => req<ProjectSettings>('PATCH', '/settings', p),
   osrmStatus: () => req<OsrmStatus>('GET', '/osrm/status'),
+  inventory: (scope: InventoryScope = 'all') => req<InventoryResult>('GET', `/inventory?scope=${encodeURIComponent(scope)}`),
+  saveInventoryStock: (stock: Record<string, number>) => req<{ stock: Record<string, number> }>('PATCH', '/inventory/stock', { stock }),
 
   async elements(): Promise<NetElement[]> {
     const fc = await req<FC<NetElement>>('GET', '/elements');
@@ -214,10 +287,10 @@ export const api = {
     const fc = await req<FC<Cable>>('GET', '/cables');
     return fc.features.map(f => ({ ...f.properties, coordinates: f.geometry.coordinates }));
   },
-  createCable: (c: { name: string; fiber_count: number; from_element_id: number; to_element_id: number; coordinates: [number, number][]; properties?: Record<string, unknown> }) =>
+  createCable: (c: { name: string; fiber_count: number; from_element_id: number; to_element_id: number; coordinates: [number, number][]; status?: string; properties?: Record<string, unknown> }) =>
     req<Cable>('POST', '/cables', c),
   deleteCable: (id: number) => req<void>('DELETE', `/cables/${id}`),
-  updateCable: (id: number, p: Partial<{ name: string; attenuation_db_km: number; from_element_id: number; to_element_id: number; properties: Record<string, unknown>; coordinates: [number, number][] }>) =>
+  updateCable: (id: number, p: Partial<{ name: string; status: string; attenuation_db_km: number; from_element_id: number; to_element_id: number; properties: Record<string, unknown>; coordinates: [number, number][] }>) =>
     req<Cable>('PATCH', `/cables/${id}`, p),
   pointsToPoles: (id: number) => req<{ created: number }>('POST', `/cables/${id}/points-to-poles`),
   autoRoute: (from_element_id: number, to_element_id: number, max_span_m: number) =>

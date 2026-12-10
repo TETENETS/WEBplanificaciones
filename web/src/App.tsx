@@ -52,10 +52,11 @@ function napCoverageColor(free: number, capacity: number) {
   if (free >= 1) return '#d97706';
   return '#dc2626';
 }
-import { HAS_DIAGRAM, STATUSES, TYPE_STYLE, elementColor, isEmptyDiagram } from './elementTypes';
+import { HAS_DIAGRAM, isImplanted, NO_IMPLANTED_COLOR, STATUSES, TYPE_STYLE, elementColor, isEmptyDiagram } from './elementTypes';
 import BoxEditor from './components/BoxEditor';
 import BudgetPanel from './components/BudgetPanel';
 import ElementForm, { ElementFormValue } from './components/ElementForm';
+import InventoryModal from './components/InventoryModal';
 import BaseLayers from './components/BaseLayers';
 import TopToolbar, { Mode } from './components/TopToolbar';
 import UnifilarModal from './components/UnifilarModal';
@@ -71,6 +72,7 @@ import {
   IconFlashlight,
   IconFocus,
   IconImport,
+  IconInventory,
   IconUnifilar,
 } from './components/Icons';
 
@@ -187,6 +189,7 @@ export default function App() {
   const [openBox, setOpenBox] = useState<NetElement | null>(null);
   const [boxHistory, setBoxHistory] = useState<NetElement[]>([]);
   const [unifilarOpen, setUnifilarOpen] = useState(false);
+  const [inventoryOpen, setInventoryOpen] = useState(false);
   const [fiberCount, setFiberCount] = useState(12);
   const [cableName, setCableName] = useState('');
   const [autoRoute, setAutoRoute] = useState(true);
@@ -409,7 +412,11 @@ export default function App() {
   // Atajos de teclado estilo FiberQ
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (openBox || editing || unifilarOpen) return;
+      if (e.key === 'Escape' && inventoryOpen) {
+        setInventoryOpen(false);
+        return;
+      }
+      if (openBox || editing || unifilarOpen || inventoryOpen) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       const inEditable = !!target && (
@@ -440,6 +447,7 @@ export default function App() {
       if (key === 'f') { switchMode({ kind: 'coverage' }); return; }
       if (key === 'b') { switchMode(mode.kind === 'budget' ? { kind: 'select' } : { kind: 'budget' }); return; }
       if (key === 'u') { setUnifilarOpen(true); return; }
+      if (key === 'n') { setInventoryOpen(true); return; }
       if (key === 'i') { switchMode({ kind: 'poles' }); return; }
       if (key === 'm') { setToolbarMinimized(m => !m); return; }
       const idx = Number(e.key) - 1;
@@ -449,7 +457,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [openBox, editing, unifilarOpen, draft, routePreview, noPoles, editCable, mode.kind, switchMode]);
+  }, [openBox, editing, unifilarOpen, inventoryOpen, draft, routePreview, noPoles, editCable, mode.kind, switchMode]);
 
   const onCableClick = (c: Cable) => {
     if (mode.kind !== 'editCable') return;
@@ -539,12 +547,33 @@ export default function App() {
   const createElementAt = async (type: ElementType, lat: number, lng: number, pole?: NetElement) => {
     const n = elements.filter(e => e.type === type).length + 1;
     const el = await api.createElement({
-      type, lat, lng, status: 'proyecto',
+      type, lat, lng, status: 'no_implantado',
       name: `${TYPE_STYLE[type].prefix}-${String(n).padStart(2, '0')}`,
       properties: pole ? { poste: pole.name } : {},
     });
     await reload();
     if (HAS_DIAGRAM.includes(type)) setOpenBox({ ...el, diagram_items: 0 });
+  };
+
+  const toggleElementImplanted = async (el: Pick<NetElement, 'id' | 'status'>) => {
+    const nextStatus = isImplanted(el.status) ? 'no_implantado' : 'implantado';
+    try {
+      const upd = await api.updateElement(el.id, { status: nextStatus });
+      setOpenBox(prev => (prev && prev.id === upd.id ? { ...prev, ...upd } : prev));
+      setElements(prev => prev.map(e => (e.id === upd.id ? { ...e, ...upd } : e)));
+    } catch (err) {
+      fail(err);
+    }
+  };
+
+  const toggleCableImplanted = async (c: Pick<Cable, 'id' | 'status'>) => {
+    const nextStatus = isImplanted(c.status) ? 'no_implantado' : 'implantado';
+    try {
+      const upd = await api.updateCable(c.id, { status: nextStatus });
+      setCables(prev => prev.map(x => (x.id === upd.id ? { ...x, status: upd.status ?? nextStatus } : x)));
+    } catch (err) {
+      fail(err);
+    }
   };
 
   const saveEdit = async (v: ElementFormValue) => {
@@ -701,6 +730,13 @@ export default function App() {
     openDiagram(target);
   };
 
+  const openElementFromInventory = (elementId: number) => {
+    const target = elementById.get(elementId);
+    if (!target || !HAS_DIAGRAM.includes(target.type)) return;
+    setInventoryOpen(false);
+    openDiagram(target);
+  };
+
   const showFlashOnMap = (r: FlashlightResult) => {
     setOpenBox(null);
     setBoxHistory([]);
@@ -777,6 +813,8 @@ export default function App() {
           autoBudgetLoading={autoBudgetLoading}
           unifilarOpen={unifilarOpen}
           onOpenUnifilar={() => setUnifilarOpen(o => !o)}
+          inventoryOpen={inventoryOpen}
+          onOpenInventory={() => setInventoryOpen(o => !o)}
           onExport={fmt => download(`/api/v1/export/map.${fmt}`)}
           onMinimize={() => setToolbarMinimized(true)}
         />
@@ -804,28 +842,53 @@ export default function App() {
               pathOptions={{ color: '#facc15', weight: 14, opacity: 0.55 }} interactive={false} />
           ))}
 
-          {cables.map(c => (
-            <Polyline key={c.id} positions={c.coordinates.map(([lng, lat]) => [lat, lng])}
-              eventHandlers={{ click: () => onCableClick(c) }}
-              pathOptions={{
-                color: editCable?.id === c.id ? '#f97316' : litCables.has(c.id) ? '#eab308' : c.fiber_count >= 48 ? '#1d4ed8' : '#0ea5e9',
-                weight: editCable?.id === c.id ? 5 : c.fiber_count >= 48 ? 5 : c.fiber_count === 1 ? 2 : 3,
-                opacity: flash && !litCables.has(c.id) ? 0.35 : 1,
-              }}>
-              <Tooltip sticky>{c.name} · {c.fiber_count} FO · {Math.round(c.length_m)} m</Tooltip>
-              {mode.kind === 'select' && (
-                <Popup>
-                  <b>{c.name}</b><br />{c.fiber_count} hilos · {Math.round(c.length_m)} m<br />
-                  {elementById.get(c.from_element_id ?? -1)?.name} → {elementById.get(c.to_element_id ?? -1)?.name}<br />
-                  {Array.isArray(c.properties?.postes) && <>Postes: {(c.properties.postes as string[]).join(', ')}<br /></>}
-                  <div className="popup-actions">
-                    <button onClick={() => { void api.pointsToPoles(c.id).then(r => { setInfo(`Postes creados: ${r.created}`); reload(); }).catch(fail); }}>Crear postes desde puntos</button>
-                    <button className="danger" onClick={() => remove(() => api.deleteCable(c.id))}>Eliminar cable</button>
-                  </div>
-                </Popup>
-              )}
-            </Polyline>
-          ))}
+          {cables.map(c => {
+            const cableImplanted = isImplanted(c.status);
+            const cableStroke = editCable?.id === c.id
+              ? '#f97316'
+              : litCables.has(c.id)
+                ? '#eab308'
+                : !cableImplanted
+                  ? NO_IMPLANTED_COLOR
+                  : c.fiber_count >= 48
+                    ? '#1d4ed8'
+                    : '#0ea5e9';
+            return (
+              <Polyline key={c.id} positions={c.coordinates.map(([lng, lat]) => [lat, lng])}
+                eventHandlers={{ click: () => onCableClick(c) }}
+                pathOptions={{
+                  color: cableStroke,
+                  weight: editCable?.id === c.id ? 5 : c.fiber_count >= 48 ? 5 : c.fiber_count === 1 ? 2 : 3,
+                  dashArray: !cableImplanted && editCable?.id !== c.id ? '6 4' : undefined,
+                  opacity: flash && !litCables.has(c.id) ? 0.35 : !cableImplanted ? 0.75 : 1,
+                }}>
+                <Tooltip sticky>
+                  {c.name} · {c.fiber_count} FO · {Math.round(c.length_m)} m
+                  {!cableImplanted && ' (no implantado)'}
+                </Tooltip>
+                {mode.kind === 'select' && (
+                  <Popup>
+                    <b>{c.name}</b><br />{c.fiber_count} hilos · {Math.round(c.length_m)} m · <b>{cableImplanted ? 'Implantado' : 'No implantado'}</b><br />
+                    {elementById.get(c.from_element_id ?? -1)?.name} → {elementById.get(c.to_element_id ?? -1)?.name}<br />
+                    {Array.isArray(c.properties?.postes) && <>Postes: {(c.properties.postes as string[]).join(', ')}<br /></>}
+                    <div className="popup-actions">
+                      <button
+                        type="button"
+                        className={`implant-toggle ${cableImplanted ? 'on' : 'off'}`}
+                        aria-pressed={cableImplanted}
+                        onClick={() => void toggleCableImplanted(c)}
+                      >
+                        <span className="implant-switch"><span className="implant-knob" /></span>
+                        <span>{cableImplanted ? 'Implantado' : 'No implantado'}</span>
+                      </button>
+                      <button onClick={() => { void api.pointsToPoles(c.id).then(r => { setInfo(`Postes creados: ${r.created}`); reload(); }).catch(fail); }}>Crear postes desde puntos</button>
+                      <button className="danger" onClick={() => remove(() => api.deleteCable(c.id))}>Eliminar cable</button>
+                    </div>
+                  </Popup>
+                )}
+              </Polyline>
+            );
+          })}
 
           {editCable && (
             <>
@@ -862,19 +925,27 @@ export default function App() {
 
           {elementsToDraw.map(el => {
             const color = elementColor(el);
-            const planned = el.status === 'proyecto' || el.status === 'no_implantado';
+            const implanted = isImplanted(el.status);
+            const planned = !implanted;
             return (
               <CircleMarker key={el.id} center={[el.lat, el.lng]} radius={TYPE_STYLE[el.type]?.radius ?? 5}
                 pathOptions={{
-                  color: planned ? '#334155' : '#fff', weight: 2, dashArray: planned ? '3 2' : undefined,
-                  fillColor: color, fillOpacity: flash && !flash.keyPoints.some(k => k.element_id === el.id) ? 0.45 : 1,
+                  color: planned ? '#475569' : '#fff',
+                  weight: 2,
+                  dashArray: planned ? '3 2' : undefined,
+                  fillColor: color,
+                  fillOpacity: flash && !flash.keyPoints.some(k => k.element_id === el.id) ? 0.45 : planned ? 0.72 : 1,
                 }}
                 eventHandlers={{
                   click: e => { e.originalEvent.stopPropagation(); onElementClick(el); },
                   dblclick: e => { e.originalEvent.stopPropagation(); e.target.closePopup(); openDiagram(el); },
                 }}
                 bubblingMouseEvents={false}>
-                <Tooltip direction="top">{el.name}{isEmptyDiagram(el) && ' (diagrama vacío)'}</Tooltip>
+                <Tooltip direction="top">
+                  {el.name}
+                  {planned ? ' (no implantado)' : ''}
+                  {isEmptyDiagram(el) && ' (diagrama vacío)'}
+                </Tooltip>
                 {mode.kind === 'select' && (
                   <Popup>
                     <b>{el.name}</b><br />{TYPE_STYLE[el.type]?.label} · {statusLabel(el.status)}
@@ -905,6 +976,15 @@ export default function App() {
                       </tbody>
                     </table>
                     <div className="popup-actions">
+                      <button
+                        type="button"
+                        className={`implant-toggle ${implanted ? 'on' : 'off'}`}
+                        aria-pressed={implanted}
+                        onClick={() => void toggleElementImplanted(el)}
+                      >
+                        <span className="implant-switch"><span className="implant-knob" /></span>
+                        <span>{implanted ? 'Implantado' : 'No implantado'}</span>
+                      </button>
                       {HAS_DIAGRAM.includes(el.type) && <button onClick={() => openDiagram(el)}>Diagrama</button>}
                       {el.type === 'CTO' && selectedNapCoverage?.element.id === el.id && (
                         <button onClick={() => setSelectedNapCoverage(null)}>Ocultar área</button>
@@ -1047,6 +1127,15 @@ export default function App() {
               onClick={() => setUnifilarOpen(o => !o)}
             >
               <IconUnifilar />
+            </button>
+            <button
+              type="button"
+              className={`tb-btn tb-icon-only ${inventoryOpen ? 'active' : ''}`}
+              title="Inventario / BOM (N)"
+              aria-label="Inventario y BOM"
+              onClick={() => setInventoryOpen(o => !o)}
+            >
+              <IconInventory />
             </button>
             {mode.kind !== 'select' && (
               <>
@@ -1508,8 +1597,8 @@ export default function App() {
               {elements.length - poles.length} elementos · {poles.length} postes · {cables.length} cables
             </span>
             <span className="status-legend">
-              <span className="legend-dot empty" />Vacío
-              <span className="legend-dot planned" />Proyecto
+              <span className="legend-dot planned" />No implantado
+              <span className="legend-dot" style={{ background: '#15803d' }} />Implantado
             </span>
             <button
               id="status-minimize"
@@ -1534,6 +1623,7 @@ export default function App() {
           onNavigateElement={navigateBoxTo}
           backLabel={boxHistory.length ? boxHistory[boxHistory.length - 1].name : null}
           onGoBack={goBackBox}
+          onToggleImplanted={() => void toggleElementImplanted(elements.find(e => e.id === openBox.id) ?? openBox)}
         />
       )}
 
@@ -1543,6 +1633,15 @@ export default function App() {
           marginDb={budgetMarginDb}
           onClose={() => setUnifilarOpen(false)}
           onOpenElement={openElementFromUnifilar}
+        />
+      )}
+
+      {inventoryOpen && (
+        <InventoryModal
+          onClose={() => setInventoryOpen(false)}
+          onToggleElementStatus={async (id, curStatus) => { await toggleElementImplanted({ id, status: curStatus }); }}
+          onToggleCableStatus={async (id, curStatus) => { await toggleCableImplanted({ id, status: curStatus }); }}
+          onOpenElement={openElementFromInventory}
         />
       )}
 

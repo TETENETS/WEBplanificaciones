@@ -15,6 +15,7 @@ import {
   IconFlashlight,
   IconHelp,
   IconImport,
+  IconInventory,
   IconNapArea,
   IconPolesToggle,
   IconSelect,
@@ -55,6 +56,8 @@ interface TopToolbarProps {
   autoBudgetLoading: boolean;
   unifilarOpen: boolean;
   onOpenUnifilar: () => void;
+  inventoryOpen: boolean;
+  onOpenInventory: () => void;
   onExport: (format: 'kmz' | 'kml') => void;
   onMinimize: () => void;
 }
@@ -74,6 +77,8 @@ export default function TopToolbar({
   autoBudgetLoading,
   unifilarOpen,
   onOpenUnifilar,
+  inventoryOpen,
+  onOpenInventory,
   onExport,
   onMinimize,
 }: TopToolbarProps) {
@@ -240,6 +245,17 @@ export default function TopToolbar({
             <IconUnifilar />
             <span className="tb-label">Unifilar</span>
           </button>
+          <button
+            id="tb-inventory"
+            type="button"
+            className={`tb-btn ${inventoryOpen ? 'active' : ''}`}
+            title="Inventario y lista de materiales BOM (N)"
+            aria-pressed={inventoryOpen}
+            onClick={onOpenInventory}
+          >
+            <IconInventory />
+            <span className="tb-label">Inventario</span>
+          </button>
         </div>
 
         <span className="tb-sep" aria-hidden="true" />
@@ -315,6 +331,15 @@ export default function TopToolbar({
           {openMenu === 'export' && (
             <div className="tb-popover" role="menu">
               <button
+                id="tb-export-inventory"
+                type="button"
+                role="menuitem"
+                onClick={() => { onOpenInventory(); setOpenMenu(null); }}
+              >
+                <span>Exportar inventario (BOM)</span>
+                <span className="kbd">Excel / CSV</span>
+              </button>
+              <button
                 id="tb-export-kmz"
                 type="button"
                 role="menuitem"
@@ -352,8 +377,9 @@ export default function TopToolbar({
             <div className="tb-popover tb-help-popover">
               <div className="help-section">
                 <div className="help-title">Simbología del mapa</div>
-                <div className="legend-row"><span className="legend-chip empty" /> Gris: diagrama lógico vacío</div>
-                <div className="legend-row"><span className="legend-chip planned" /> Borde punteado: en proyecto</div>
+                <div className="legend-row"><span className="legend-chip planned" /> Gris punteado: No implantado (planificado)</div>
+                <div className="legend-row"><span className="legend-chip" style={{ background: '#15803d', borderColor: '#fff' }} /> Color sólido: Implantado en sitio</div>
+                <div className="legend-row"><span className="legend-chip empty" /> Gris sólido: implantado, diagrama vacío</div>
                 <div className="legend-row"><span className="legend-chip hint" /> Doble clic en nodo/caja: abre diagrama</div>
               </div>
               <div className="help-section">
@@ -365,6 +391,7 @@ export default function TopToolbar({
                   <span>Linterna / Viabilidad</span><kbd>L / F</kbd>
                   <span>Presupuesto óptico</span><kbd>B</kbd>
                   <span>Diagrama unifilar</span><kbd>U</kbd>
+                  <span>Inventario / BOM</span><kbd>N</kbd>
                   <span>Importar CSV</span><kbd>I</kbd>
                   <span>Minimizar barra superior</span><kbd>M</kbd>
                   <span>Cancelar / Volver</span><kbd>Esc</kbd>

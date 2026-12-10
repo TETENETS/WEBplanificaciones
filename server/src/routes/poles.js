@@ -87,7 +87,7 @@ export default async function polesRoutes(app) {
         await c.query(
           `INSERT INTO elements (type, name, status, properties, geom)
            VALUES ($1, $2, $3, $4, ST_SetSRID(ST_MakePoint($5, $6), 4326))`,
-          [type, p.name, req.body.status || (type === 'POSTE' ? 'implantado' : 'proyecto'), p.properties, p.lng, p.lat]);
+          [type, p.name, req.body.status || 'no_implantado', p.properties, p.lng, p.lat]);
         inserted++;
       }
     });

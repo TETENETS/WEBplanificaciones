@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api, Connection, Diagram, EndKind, Equipment, EquipmentKind, Fiber, FlashlightResult, NetElement, Splitter,
 } from '../api';
-import { HAS_DIAGRAM, TYPE_STYLE } from '../elementTypes';
+import { HAS_DIAGRAM, isImplanted, TYPE_STYLE } from '../elementTypes';
 import { fiberTia, TiaColor, tiaColor } from '../tia598';
 import { IconMaximize, IconRestore } from './Icons';
 
@@ -71,7 +71,7 @@ function readCablePos(elementId: number): Record<number, Point> {
   }
 }
 
-export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, onNavigateElement, backLabel, onGoBack }: {
+export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, onNavigateElement, backLabel, onGoBack, onToggleImplanted }: {
   element: NetElement;
   onClose: () => void;
   onShowOnMap: (r: FlashlightResult) => void;
@@ -79,6 +79,7 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
   onNavigateElement?: (elementId: number) => void;
   backLabel?: string | null;
   onGoBack?: () => void;
+  onToggleImplanted?: () => void | Promise<void>;
 }) {
   const [d, setD] = useState<Diagram | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -584,6 +585,22 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
               </button>
             )}
             <h3><span className="dot" style={{ background: TYPE_STYLE[element.type]?.color }} /> {TYPE_STYLE[element.type]?.label} · {element.name}</h3>
+            {onToggleImplanted && (() => {
+              const imp = isImplanted(element.status);
+              return (
+                <button
+                  type="button"
+                  id="diag-implant-toggle"
+                  className={`implant-toggle ${imp ? 'on' : 'off'}`}
+                  aria-pressed={imp}
+                  title={imp ? 'Implantado en sitio (clic para pasar a No implantado)' : 'No implantado / planificado (clic para marcar como Implantado)'}
+                  onClick={() => void onToggleImplanted()}
+                >
+                  <span className="implant-switch"><span className="implant-knob" /></span>
+                  <span>{imp ? 'Implantado' : 'No implantado'}</span>
+                </button>
+              );
+            })()}
           </div>
           <div className="row" style={{ marginTop: 0 }}>
             <button

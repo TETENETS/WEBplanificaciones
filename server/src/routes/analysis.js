@@ -10,6 +10,38 @@ import {
   normalizeProjectSettings,
   probeOsrmStatus,
 } from '../coverage.js';
+import {
+  buildInventory,
+  inventoryToCsv,
+  normalizeInventoryScope,
+  normalizeStockMap,
+} from '../inventory.js';
+
+async function loadInventoryRaw() {
+  const [els, cabs, spls, conns, eqs, stockRows] = await Promise.all([
+    query(`SELECT id, type, name, status FROM elements ORDER BY type, id`),
+    query(
+      `SELECT id, name, fiber_count, status, slack_m::float8 AS slack_m,
+              from_element_id, to_element_id,
+              ROUND(ST_Length(geom::geography)::numeric, 2)::float8 AS length_m
+         FROM cables ORDER BY fiber_count, id`,
+    ),
+    query(`SELECT id, element_id, name, ratio, connectorized FROM splitters ORDER BY id`),
+    query(`SELECT id, element_id, kind FROM connections ORDER BY id`),
+    query(`SELECT id, element_id, kind, name FROM equipment ORDER BY id`),
+    query(`SELECT value FROM project_settings WHERE key = 'inventory_stock'`).catch(() => ({ rows: [] })),
+  ]);
+  return {
+    raw: {
+      elements: els.rows,
+      cables: cabs.rows,
+      splitters: spls.rows,
+      connections: conns.rows,
+      equipment: eqs.rows,
+    },
+    stock: normalizeStockMap(stockRows.rows?.[0]?.value),
+  };
+}
 
 async function loadProjectSettings() {
   try {
@@ -416,5 +448,52 @@ export default async function analysisRoutes(app) {
         return { steps, lengthKm: Math.round(lengthKm * 1000) / 1000, budget };
       }),
     };
+  });
+
+  // Inventario / BOM de red con filtro por estado (toda la red / no implantados / implantados) y descuentos de almacén
+  app.get('/inventory', {
+    schema: {
+      querystring: {
+        type: 'object',
+        properties: {
+          scope: { type: 'string', enum: ['all', 'no_implantado', 'implantado'] },
+        },
+      },
+    },
+  }, async (req) => {
+    const scope = normalizeInventoryScope(req.query?.scope);
+    const { raw, stock } = await loadInventoryRaw();
+    return buildInventory(raw, { scope, stock });
+  });
+
+  app.patch('/inventory/stock', {
+    schema: {
+      body: {
+        type: 'object',
+        required: ['stock'],
+        properties: {
+          stock: { type: 'object' },
+        },
+      },
+    },
+  }, async (req) => {
+    const clean = normalizeStockMap(req.body?.stock);
+    await query(
+      `INSERT INTO project_settings (key, value, updated_at)
+       VALUES ('inventory_stock', $1::jsonb, now())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+      [JSON.stringify(clean)],
+    );
+    return { stock: clean };
+  });
+
+  app.get('/export/inventory.csv', async (req, reply) => {
+    const scope = normalizeInventoryScope(req.query?.scope);
+    const { raw, stock } = await loadInventoryRaw();
+    const inv = buildInventory(raw, { scope, stock });
+    const csv = inventoryToCsv(inv);
+    reply.header('Content-Type', 'text/csv; charset=utf-8');
+    reply.header('Content-Disposition', `attachment; filename="inventario-fttx-${scope}.csv"`);
+    return csv;
   });
 }

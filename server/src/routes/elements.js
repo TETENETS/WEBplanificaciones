@@ -62,7 +62,7 @@ export default async function elementsRoutes(app) {
     const b = req.body;
     const { rows } = await query(
       `INSERT INTO elements (type, name, status, properties, geom)
-       VALUES ($1, $2, COALESCE($3, 'proyectado'), $4, ST_SetSRID(ST_MakePoint($5, $6), 4326))
+       VALUES ($1, $2, COALESCE($3, 'no_implantado'), $4, ST_SetSRID(ST_MakePoint($5, $6), 4326))
        RETURNING ${COLS}`,
       [b.type, b.name, b.status ?? null, b.properties || {}, b.lng, b.lat],
     );
