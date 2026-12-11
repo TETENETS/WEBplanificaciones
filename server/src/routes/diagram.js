@@ -58,7 +58,10 @@ async function endIsFree(elementId, k, i, p) {
 export default async function diagramRoutes(app) {
   app.get('/elements/:id/diagram', async (req, reply) => {
     const id = Number(req.params.id);
-    const el = (await query('SELECT id, type, name, status, properties FROM elements WHERE id=$1', [id])).rows[0];
+    const el = (await query(
+      'SELECT id, type, name, status, properties FROM elements WHERE id=$1 AND project_id=$2',
+      [id, req.projectId],
+    )).rows[0];
     if (!el) return reply.code(404).send({ error: 'No encontrado' });
 
     const cables = (await query(
@@ -70,8 +73,8 @@ export default async function diagramRoutes(app) {
          FROM cables c
          LEFT JOIN elements fe ON fe.id = c.from_element_id
          LEFT JOIN elements te ON te.id = c.to_element_id
-        WHERE c.from_element_id = $1 OR c.to_element_id = $1
-        ORDER BY c.id`, [id])).rows;
+        WHERE c.project_id = $2 AND (c.from_element_id = $1 OR c.to_element_id = $1)
+        ORDER BY c.id`, [id, req.projectId])).rows;
 
     const fibers = cables.length
       ? (await query('SELECT * FROM fibers WHERE cable_id = ANY($1) ORDER BY cable_id, number',
@@ -87,8 +90,8 @@ export default async function diagramRoutes(app) {
       `SELECT id, a_kind, a_id, a_port, b_kind, b_id, b_port, kind, tray, loss_db::float8 AS loss_db
          FROM connections WHERE element_id=$1 ORDER BY id`, [id])).rows;
 
-    // Señal: qué extremos de esta caja reciben luz desde alguna OLT y con qué potencia
-    const net = await loadNetwork();
+    // Señal: qué extremos de esta caja reciben luz desde alguna OLT del proyecto y con qué potencia
+    const net = await loadNetwork(req.projectId);
     const power = networkSignal(net);
     const signal = {};
     const mine = [
@@ -125,6 +128,8 @@ export default async function diagramRoutes(app) {
       },
     },
   }, async (req, reply) => {
+    const own = await query('SELECT 1 FROM elements WHERE id=$1 AND project_id=$2', [req.params.id, req.projectId]);
+    if (!own.rowCount) return reply.code(404).send({ error: 'Elemento no encontrado en el proyecto' });
     const b = req.body;
     const { rows } = await query(
       `INSERT INTO splitters (element_id, name, ratio, level, connectorized, allows_client, diagram_x, diagram_y)
@@ -136,17 +141,24 @@ export default async function diagramRoutes(app) {
     return reply.code(201).send(rows[0]);
   });
 
-  app.patch('/splitters/:id', async (req) => {
+  app.patch('/splitters/:id', async (req, reply) => {
     const b = req.body || {};
     const { rows } = await query(
       `UPDATE splitters SET name = COALESCE($2, name), diagram_x = COALESCE($3, diagram_x),
               diagram_y = COALESCE($4, diagram_y)
-        WHERE id=$1 RETURNING id, name, ratio, level, diagram_x::float8 AS x, diagram_y::float8 AS y`,
-      [req.params.id, b.name ?? null, b.x ?? null, b.y ?? null]);
+        WHERE id=$1 AND element_id IN (SELECT id FROM elements WHERE project_id=$5)
+        RETURNING id, name, ratio, level, diagram_x::float8 AS x, diagram_y::float8 AS y`,
+      [req.params.id, b.name ?? null, b.x ?? null, b.y ?? null, req.projectId]);
+    if (!rows[0]) return reply.code(404).send({ error: 'Splitter no encontrado' });
     return rows[0];
   });
 
   app.delete('/splitters/:id', async (req, reply) => {
+    const own = await query(
+      `SELECT id FROM splitters WHERE id=$1 AND element_id IN (SELECT id FROM elements WHERE project_id=$2)`,
+      [req.params.id, req.projectId],
+    );
+    if (!own.rows[0]) return reply.code(204).send();
     await query(
       `DELETE FROM connections WHERE (a_kind LIKE 'splitter%' AND a_id=$1) OR (b_kind LIKE 'splitter%' AND b_id=$1)`,
       [req.params.id]);
@@ -172,6 +184,8 @@ export default async function diagramRoutes(app) {
       },
     },
   }, async (req, reply) => {
+    const own = await query('SELECT 1 FROM elements WHERE id=$1 AND project_id=$2', [req.params.id, req.projectId]);
+    if (!own.rowCount) return reply.code(404).send({ error: 'Elemento no encontrado en el proyecto' });
     const b = req.body;
     const receiver = !['OLT', 'ODF'].includes(b.kind);
     const { rows } = await query(
@@ -182,17 +196,24 @@ export default async function diagramRoutes(app) {
     return reply.code(201).send(rows[0]);
   });
 
-  app.patch('/equipment/:id', async (req) => {
+  app.patch('/equipment/:id', async (req, reply) => {
     const b = req.body || {};
     const { rows } = await query(
       `UPDATE equipment SET name = COALESCE($2, name), properties = COALESCE($3, properties),
               diagram_x = COALESCE($4, diagram_x), diagram_y = COALESCE($5, diagram_y)
-        WHERE id=$1 RETURNING ${EQ_COLS}`,
-      [req.params.id, b.name ?? null, b.properties ?? null, b.x ?? null, b.y ?? null]);
+        WHERE id=$1 AND element_id IN (SELECT id FROM elements WHERE project_id=$6)
+        RETURNING ${EQ_COLS}`,
+      [req.params.id, b.name ?? null, b.properties ?? null, b.x ?? null, b.y ?? null, req.projectId]);
+    if (!rows[0]) return reply.code(404).send({ error: 'Equipo no encontrado' });
     return rows[0];
   });
 
   app.delete('/equipment/:id', async (req, reply) => {
+    const own = await query(
+      `SELECT id FROM equipment WHERE id=$1 AND element_id IN (SELECT id FROM elements WHERE project_id=$2)`,
+      [req.params.id, req.projectId],
+    );
+    if (!own.rows[0]) return reply.code(204).send();
     await query(`DELETE FROM connections WHERE (a_kind='equipment' AND a_id=$1) OR (b_kind='equipment' AND b_id=$1)`,
       [req.params.id]);
     await query('DELETE FROM equipment WHERE id=$1', [req.params.id]);
@@ -221,6 +242,8 @@ export default async function diagramRoutes(app) {
   }, async (req, reply) => {
     const b = req.body;
     const elementId = Number(req.params.id);
+    const own = await query('SELECT 1 FROM elements WHERE id=$1 AND project_id=$2', [elementId, req.projectId]);
+    if (!own.rowCount) return reply.code(404).send({ error: 'Elemento no encontrado en el proyecto' });
     const ends = [[b.a_kind, b.a_id, b.a_port ?? 0], [b.b_kind, b.b_id, b.b_port ?? 0]];
     const bad = msg => reply.code(400).send({ error: msg });
 
@@ -240,7 +263,8 @@ export default async function diagramRoutes(app) {
       if (k === 'fiber') {
         ok = (await query(
           `SELECT 1 FROM fibers f JOIN cables c ON c.id=f.cable_id
-            WHERE f.id=$2 AND (c.from_element_id=$1 OR c.to_element_id=$1)`, [elementId, i])).rowCount > 0;
+            WHERE f.id=$2 AND c.project_id=$3 AND (c.from_element_id=$1 OR c.to_element_id=$1)`,
+          [elementId, i, req.projectId])).rowCount > 0;
       } else if (k === 'equipment') {
         const eq = (await query('SELECT * FROM equipment WHERE id=$1 AND element_id=$2', [i, elementId])).rows[0];
         ok = !!eq && validEquipmentPort(eq, p);
@@ -298,6 +322,8 @@ export default async function diagramRoutes(app) {
   }, async (req, reply) => {
     const b = req.body;
     const elementId = Number(req.params.id);
+    const own = await query('SELECT 1 FROM elements WHERE id=$1 AND project_id=$2', [elementId, req.projectId]);
+    if (!own.rowCount) return reply.code(404).send({ error: 'Elemento no encontrado en el proyecto' });
     const bad = msg => reply.code(400).send({ error: msg });
     const pairs = b.pairs.map((p, idx) => ({
       idx,
@@ -353,7 +379,10 @@ export default async function diagramRoutes(app) {
   }, async (req, reply) => {
     await tx(async (c) => {
       for (const id of req.body.ids) {
-        const { rows } = await c.query('DELETE FROM connections WHERE id=$1 RETURNING *', [id]);
+        const { rows } = await c.query(
+          `DELETE FROM connections WHERE id=$1 AND element_id IN (SELECT id FROM elements WHERE project_id=$2) RETURNING *`,
+          [id, req.projectId],
+        );
         const conn = rows[0];
         if (!conn) continue;
         const fiberIds = [conn.a_kind === 'fiber' && conn.a_id, conn.b_kind === 'fiber' && conn.b_id].filter(Boolean);
@@ -374,7 +403,10 @@ export default async function diagramRoutes(app) {
       return reply.code(400).send({ error: 'ID de conexión inválido' });
     }
     await tx(async (db) => {
-      const { rows } = await db.query('DELETE FROM connections WHERE id=$1 RETURNING *', [connId]);
+      const { rows } = await db.query(
+        `DELETE FROM connections WHERE id=$1 AND element_id IN (SELECT id FROM elements WHERE project_id=$2) RETURNING *`,
+        [connId, req.projectId],
+      );
       const c = rows[0];
       if (!c) return;
       const ids = [c.a_kind === 'fiber' && c.a_id, c.b_kind === 'fiber' && c.b_id].filter(Boolean);
@@ -406,7 +438,7 @@ export default async function diagramRoutes(app) {
     },
   }, async (req) => {
     const { kind, id, port, direction } = req.query;
-    const net = await loadNetwork();
+    const net = await loadNetwork(req.projectId);
     const startKey = endKey(kind, id, port);
     // Si el extremo ya recibe señal de una OLT, usamos esa potencia como punto de partida
     const power = networkSignal(net);

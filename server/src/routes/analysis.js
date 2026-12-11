@@ -1,6 +1,7 @@
 import { query } from '../db.js';
 import { linkBudget, PON_CLASSES, SPLITTER_LOSS_DB } from '../budget.js';
 import { loadNetwork, autoNetworkBudget, buildUnifilar } from '../light.js';
+import { slugifyProjectName } from '../projects.js';
 import {
   clearCoverageCache,
   computePointCoverageArea,
@@ -17,19 +18,38 @@ import {
   normalizeStockMap,
 } from '../inventory.js';
 
-async function loadInventoryRaw() {
+async function loadInventoryRaw(projectId) {
   const [els, cabs, spls, conns, eqs, stockRows] = await Promise.all([
-    query(`SELECT id, type, name, status FROM elements ORDER BY type, id`),
+    query(`SELECT id, type, name, status FROM elements WHERE project_id = $1 ORDER BY type, id`, [projectId]),
     query(
       `SELECT id, name, fiber_count, status, slack_m::float8 AS slack_m,
               from_element_id, to_element_id,
               ROUND(ST_Length(geom::geography)::numeric, 2)::float8 AS length_m
-         FROM cables ORDER BY fiber_count, id`,
+         FROM cables WHERE project_id = $1 ORDER BY fiber_count, id`,
+      [projectId],
     ),
-    query(`SELECT id, element_id, name, ratio, connectorized FROM splitters ORDER BY id`),
-    query(`SELECT id, element_id, kind FROM connections ORDER BY id`),
-    query(`SELECT id, element_id, kind, name FROM equipment ORDER BY id`),
-    query(`SELECT value FROM project_settings WHERE key = 'inventory_stock'`).catch(() => ({ rows: [] })),
+    query(
+      `SELECT s.id, s.element_id, s.name, s.ratio, s.connectorized
+         FROM splitters s JOIN elements e ON e.id = s.element_id
+        WHERE e.project_id = $1 ORDER BY s.id`,
+      [projectId],
+    ),
+    query(
+      `SELECT cn.id, cn.element_id, cn.kind
+         FROM connections cn JOIN elements e ON e.id = cn.element_id
+        WHERE e.project_id = $1 ORDER BY cn.id`,
+      [projectId],
+    ),
+    query(
+      `SELECT q.id, q.element_id, q.kind, q.name
+         FROM equipment q JOIN elements e ON e.id = q.element_id
+        WHERE e.project_id = $1 ORDER BY q.id`,
+      [projectId],
+    ),
+    query(
+      `SELECT value FROM project_settings WHERE project_id = $1 AND key = 'inventory_stock'`,
+      [projectId],
+    ).catch(() => ({ rows: [] })),
   ]);
   return {
     raw: {
@@ -43,9 +63,12 @@ async function loadInventoryRaw() {
   };
 }
 
-async function loadProjectSettings() {
+async function loadProjectSettings(projectId) {
   try {
-    const { rows } = await query(`SELECT value FROM project_settings WHERE key = 'project'`);
+    const { rows } = await query(
+      `SELECT value FROM project_settings WHERE project_id = $1 AND key = 'project'`,
+      [projectId],
+    );
     return normalizeProjectSettings(rows[0]?.value || DEFAULT_PROJECT_SETTINGS);
   } catch {
     return { ...DEFAULT_PROJECT_SETTINGS };
@@ -92,8 +115,8 @@ async function mapPool(items, concurrency, worker) {
 
 export default async function analysisRoutes(app) {
   // Configuración estándar de cobertura / viabilidad del proyecto
-  app.get('/settings', async () => {
-    const settings = await loadProjectSettings();
+  app.get('/settings', async (req) => {
+    const settings = await loadProjectSettings(req.projectId);
     return { ...settings, osrmConfigured: Boolean(normalizeOsrmUrl(process.env.OSRM_URL)) };
   });
 
@@ -111,13 +134,13 @@ export default async function analysisRoutes(app) {
       },
     },
   }, async (req) => {
-    const cur = await loadProjectSettings();
+    const cur = await loadProjectSettings(req.projectId);
     const next = normalizeProjectSettings({ ...cur, ...(req.body || {}) });
     await query(
-      `INSERT INTO project_settings (key, value, updated_at)
-       VALUES ('project', $1::jsonb, now())
-       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
-      [JSON.stringify(next)],
+      `INSERT INTO project_settings (project_id, key, value, updated_at)
+       VALUES ($1, 'project', $2::jsonb, now())
+       ON CONFLICT (project_id, key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+      [req.projectId, JSON.stringify(next)],
     );
     clearCoverageCache();
     return { ...next, osrmConfigured: Boolean(normalizeOsrmUrl(process.env.OSRM_URL)) };
@@ -138,7 +161,10 @@ export default async function analysisRoutes(app) {
     }
     if (!origin) {
       try {
-        const { rows } = await query(`SELECT ST_Y(geom) AS lat, ST_X(geom) AS lng FROM elements LIMIT 1`);
+        const { rows } = await query(
+          `SELECT ST_Y(geom) AS lat, ST_X(geom) AS lng FROM elements WHERE project_id = $1 LIMIT 1`,
+          [req.projectId],
+        );
         if (rows[0] && Number.isFinite(rows[0].lat) && Number.isFinite(rows[0].lng)) {
           origin = { lat: rows[0].lat, lng: rows[0].lng };
         }
@@ -157,24 +183,24 @@ export default async function analysisRoutes(app) {
     }
   });
 
-  // Presupuesto óptico automático calculado desde todas las OLT conectadas
+  // Presupuesto óptico automático calculado desde todas las OLT conectadas del proyecto
   app.get('/budget/auto', async (req, reply) => {
     try {
       const ponClass = req.query?.ponClass || 'GPON B+';
       const marginDb = req.query?.marginDb !== undefined ? Number(req.query.marginDb) : 3;
-      const net = await loadNetwork();
+      const net = await loadNetwork(req.projectId);
       return autoNetworkBudget(net, { ponClass, marginDb });
     } catch (e) {
       return reply.code(400).send({ error: e.message });
     }
   });
 
-  // Diagrama unifilar generado automáticamente desde cables, equipos, splitters y conexiones
+  // Diagrama unifilar generado automáticamente desde cables, equipos, splitters y conexiones del proyecto
   app.get('/unifilar', async (req, reply) => {
     try {
       const ponClass = req.query?.ponClass || 'GPON B+';
       const marginDb = req.query?.marginDb !== undefined ? Number(req.query.marginDb) : 3;
-      const net = await loadNetwork();
+      const net = await loadNetwork(req.projectId);
       return buildUnifilar(net, { ponClass, marginDb });
     } catch (e) {
       return reply.code(400).send({ error: e.message });
@@ -202,7 +228,7 @@ export default async function analysisRoutes(app) {
       },
     },
   }, async (req) => {
-    const base = await loadProjectSettings();
+    const base = await loadProjectSettings(req.projectId);
     const settings = mergeCoverageQuery(base, req.query);
     const { lat, lng, includePolygon = true } = req.query;
 
@@ -211,8 +237,8 @@ export default async function analysisRoutes(app) {
        SELECT e.id, e.name, e.status, ST_X(e.geom) AS lng, ST_Y(e.geom) AS lat,
               ${CTO_CAPACITY_SQL}
          FROM elements e, p
-        WHERE e.type = 'CTO' AND ST_DWithin(e.geom::geography, p.g, $3)`,
-      [lng, lat, settings.maxDropDistanceM],
+        WHERE e.project_id = $4 AND e.type = 'CTO' AND ST_DWithin(e.geom::geography, p.g, $3)`,
+      [lng, lat, settings.maxDropDistanceM, req.projectId],
     );
 
     let poles = [];
@@ -221,9 +247,9 @@ export default async function analysisRoutes(app) {
         `WITH p AS (SELECT ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography AS g)
          SELECT id, name, ST_X(geom) AS lng, ST_Y(geom) AS lat
            FROM elements, p
-          WHERE type = 'POSTE' AND ST_DWithin(geom::geography, p.g, $3)
+          WHERE project_id = $4 AND type = 'POSTE' AND ST_DWithin(geom::geography, p.g, $3)
           LIMIT 2500`,
-        [lng, lat, settings.maxDropDistanceM + 200],
+        [lng, lat, settings.maxDropDistanceM + 200, req.projectId],
       );
       poles = rows;
     }
@@ -258,13 +284,13 @@ export default async function analysisRoutes(app) {
     const { rows } = await query(
       `SELECT e.id, e.type, e.name, e.status, ST_X(e.geom) AS lng, ST_Y(e.geom) AS lat,
               ${CTO_CAPACITY_SQL}
-         FROM elements e WHERE e.id = $1`,
-      [id],
+         FROM elements e WHERE e.id = $1 AND e.project_id = $2`,
+      [id, req.projectId],
     );
     const el = rows[0];
     if (!el) return reply.code(404).send({ error: 'Elemento no encontrado' });
 
-    const base = await loadProjectSettings();
+    const base = await loadProjectSettings(req.projectId);
     const settings = mergeCoverageQuery(base, req.query);
     let poles = [];
     if (settings.coverageMode === 'poles') {
@@ -272,9 +298,9 @@ export default async function analysisRoutes(app) {
         `WITH p AS (SELECT ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography AS g)
          SELECT id, name, ST_X(geom) AS lng, ST_Y(geom) AS lat
            FROM elements, p
-          WHERE type = 'POSTE' AND ST_DWithin(geom::geography, p.g, $3)
+          WHERE project_id = $4 AND type = 'POSTE' AND ST_DWithin(geom::geography, p.g, $3)
           LIMIT 2500`,
-        [el.lng, el.lat, settings.maxDropDistanceM + 200],
+        [el.lng, el.lat, settings.maxDropDistanceM + 200, req.projectId],
       );
       poles = pr.rows;
     }
@@ -308,22 +334,26 @@ export default async function analysisRoutes(app) {
       },
     },
   }, async (req) => {
-    const base = await loadProjectSettings();
+    const base = await loadProjectSettings(req.projectId);
     const settings = mergeCoverageQuery(base, req.query);
     const { rows: allCtos } = await query(
       `SELECT e.id, e.name, e.status, ST_X(e.geom) AS lng, ST_Y(e.geom) AS lat,
               ${CTO_CAPACITY_SQL}
          FROM elements e
-        WHERE e.type = 'CTO'
+        WHERE e.project_id = $1 AND e.type = 'CTO'
         ORDER BY e.id
         LIMIT 101`,
+      [req.projectId],
     );
     const truncated = allCtos.length > 100;
     const ctos = allCtos.slice(0, 100);
 
     let allPoles = [];
     if (settings.coverageMode === 'poles') {
-      const pr = await query(`SELECT id, name, ST_X(geom) AS lng, ST_Y(geom) AS lat FROM elements WHERE type = 'POSTE' LIMIT 5000`);
+      const pr = await query(
+        `SELECT id, name, ST_X(geom) AS lng, ST_Y(geom) AS lat FROM elements WHERE project_id = $1 AND type = 'POSTE' LIMIT 5000`,
+        [req.projectId],
+      );
       allPoles = pr.rows;
     }
 
@@ -371,15 +401,29 @@ export default async function analysisRoutes(app) {
   });
 
   // Traza aguas abajo desde un hilo: sigue fusiones, cables y splitters hasta los extremos libres.
-  // NOTA: carga la topología en memoria; para redes grandes migrar a una consulta recursiva / pgRouting.
   app.get('/trace/fiber/:id', async (req, reply) => {
     const startId = Number(req.params.id);
     const [fibersR, connsR, splR, cabR] = await Promise.all([
-      query('SELECT id, cable_id, number, color FROM fibers'),
-      query(`SELECT c.*, e.name AS element_name FROM connections c JOIN elements e ON e.id = c.element_id`),
-      query('SELECT id, name, ratio, element_id FROM splitters'),
-      query(`SELECT c.id, c.name, c.from_element_id, c.to_element_id, c.attenuation_db_km::float8 AS att,
-                    ST_Length(c.geom::geography) AS length_m FROM cables c`),
+      query(
+        `SELECT f.id, f.cable_id, f.number, f.color
+           FROM fibers f JOIN cables c ON c.id = f.cable_id WHERE c.project_id = $1`,
+        [req.projectId],
+      ),
+      query(
+        `SELECT c.*, e.name AS element_name FROM connections c
+           JOIN elements e ON e.id = c.element_id WHERE e.project_id = $1`,
+        [req.projectId],
+      ),
+      query(
+        `SELECT s.id, s.name, s.ratio, s.element_id FROM splitters s
+           JOIN elements e ON e.id = s.element_id WHERE e.project_id = $1`,
+        [req.projectId],
+      ),
+      query(
+        `SELECT c.id, c.name, c.from_element_id, c.to_element_id, c.attenuation_db_km::float8 AS att,
+                ST_Length(c.geom::geography) AS length_m FROM cables c WHERE c.project_id = $1`,
+        [req.projectId],
+      ),
     ]);
     const fibers = new Map(fibersR.rows.map(f => [f.id, f]));
     const cables = new Map(cabR.rows.map(c => [c.id, c]));
@@ -462,7 +506,7 @@ export default async function analysisRoutes(app) {
     },
   }, async (req) => {
     const scope = normalizeInventoryScope(req.query?.scope);
-    const { raw, stock } = await loadInventoryRaw();
+    const { raw, stock } = await loadInventoryRaw(req.projectId);
     return buildInventory(raw, { scope, stock });
   });
 
@@ -479,21 +523,22 @@ export default async function analysisRoutes(app) {
   }, async (req) => {
     const clean = normalizeStockMap(req.body?.stock);
     await query(
-      `INSERT INTO project_settings (key, value, updated_at)
-       VALUES ('inventory_stock', $1::jsonb, now())
-       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
-      [JSON.stringify(clean)],
+      `INSERT INTO project_settings (project_id, key, value, updated_at)
+       VALUES ($1, 'inventory_stock', $2::jsonb, now())
+       ON CONFLICT (project_id, key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+      [req.projectId, JSON.stringify(clean)],
     );
     return { stock: clean };
   });
 
   app.get('/export/inventory.csv', async (req, reply) => {
     const scope = normalizeInventoryScope(req.query?.scope);
-    const { raw, stock } = await loadInventoryRaw();
+    const { raw, stock } = await loadInventoryRaw(req.projectId);
     const inv = buildInventory(raw, { scope, stock });
     const csv = inventoryToCsv(inv);
+    const slug = slugifyProjectName(req.projectName);
     reply.header('Content-Type', 'text/csv; charset=utf-8');
-    reply.header('Content-Disposition', `attachment; filename="inventario-fttx-${scope}.csv"`);
+    reply.header('Content-Disposition', `attachment; filename="inventario-${slug}-${scope}.csv"`);
     return csv;
   });
 }

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
-import type { AutoBudgetResult, ElementType } from '../api';
+import type { AutoBudgetResult, ElementType, ProjectSummary } from '../api';
 import { TYPE_STYLE } from '../elementTypes';
 import {
   IconBrand,
@@ -13,6 +13,7 @@ import {
   IconElement,
   IconExport,
   IconFlashlight,
+  IconFolder,
   IconHelp,
   IconImport,
   IconInventory,
@@ -43,6 +44,12 @@ const SHORT_LABEL: Record<ElementType, string> = {
 };
 
 interface TopToolbarProps {
+  projects: ProjectSummary[];
+  activeProject: ProjectSummary | null;
+  onSwitchProject: (id: number) => void;
+  onOpenProjectsModal: () => void;
+  onExportProjectFile: () => void;
+  onTriggerImportProjectFile: () => void;
   mode: Mode;
   onSwitchMode: (m: Mode) => void;
   sidebarOpen: boolean;
@@ -66,6 +73,12 @@ interface TopToolbarProps {
 }
 
 export default function TopToolbar({
+  projects,
+  activeProject,
+  onSwitchProject,
+  onOpenProjectsModal,
+  onExportProjectFile,
+  onTriggerImportProjectFile,
   mode,
   onSwitchMode,
   sidebarOpen,
@@ -87,7 +100,8 @@ export default function TopToolbar({
   onExport,
   onMinimize,
 }: TopToolbarProps) {
-  const [openMenu, setOpenMenu] = useState<'export' | 'help' | null>(null);
+  const [openMenu, setOpenMenu] = useState<'project' | 'export' | 'help' | null>(null);
+  const projectRef = useRef<HTMLDivElement>(null);
   const exportRef = useRef<HTMLDivElement>(null);
   const helpRef = useRef<HTMLDivElement>(null);
 
@@ -95,7 +109,11 @@ export default function TopToolbar({
     if (!openMenu) return;
     const onMouseDown = (e: MouseEvent) => {
       const target = e.target as Node;
-      if (exportRef.current?.contains(target) || helpRef.current?.contains(target)) return;
+      if (
+        projectRef.current?.contains(target) ||
+        exportRef.current?.contains(target) ||
+        helpRef.current?.contains(target)
+      ) return;
       setOpenMenu(null);
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -130,6 +148,80 @@ export default function TopToolbar({
       <div className="tb-brand" title="FTTx Platform — Diseño FTTH / PON">
         <IconBrand />
         <h1 className="brand-title">FTTx</h1>
+      </div>
+
+      {/* Selector rápido de proyecto fuera de .tb-scroll para que el menú no se recorte */}
+      <div className="tb-dropdown tb-project-dd" ref={projectRef}>
+        <button
+          id="tb-project-btn"
+          type="button"
+          className={`tb-btn tb-project-btn ${openMenu === 'project' ? 'open' : ''}`}
+          title="Cambiar o gestionar proyectos (P)"
+          aria-haspopup="menu"
+          aria-expanded={openMenu === 'project'}
+          onClick={() => setOpenMenu(m => (m === 'project' ? null : 'project'))}
+        >
+          <IconFolder />
+          <span className="tb-project-name">{activeProject?.name ?? 'Proyecto'}</span>
+          <IconChevronDown />
+        </button>
+        {openMenu === 'project' && (
+          <div className="tb-popover tb-project-popover" role="menu">
+            <div className="tb-project-head">Proyectos ({projects.length})</div>
+            <div className="tb-project-list">
+              {projects.map(p => {
+                const isActive = p.id === activeProject?.id;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    role="menuitem"
+                    data-switch-project={p.id}
+                    className={`tb-project-item ${isActive ? 'active' : ''}`}
+                    onClick={() => {
+                      if (!isActive) onSwitchProject(p.id);
+                      setOpenMenu(null);
+                    }}
+                  >
+                    <span className="tb-project-item-main">
+                      <span>{isActive ? '✓ ' : ''}{p.name}</span>
+                      <span className="tb-project-item-meta">
+                        {p.elements_count} elem. · {p.cables_count} cables
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="tb-project-sep" />
+            <button
+              id="tb-manage-projects"
+              type="button"
+              role="menuitem"
+              onClick={() => { onOpenProjectsModal(); setOpenMenu(null); }}
+            >
+              <span>+ Nuevo / Gestionar proyectos…</span>
+              <span className="kbd">P</span>
+            </button>
+            <button
+              id="tb-import-project-file"
+              type="button"
+              role="menuitem"
+              onClick={() => { onTriggerImportProjectFile(); setOpenMenu(null); }}
+            >
+              <span>Abrir archivo (.fttx.json)</span>
+            </button>
+            <button
+              id="tb-export-project-file"
+              type="button"
+              role="menuitem"
+              disabled={!activeProject}
+              onClick={() => { onExportProjectFile(); setOpenMenu(null); }}
+            >
+              <span>Guardar archivo (.fttx.json)</span>
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="tb-scroll">
@@ -347,6 +439,16 @@ export default function TopToolbar({
           {openMenu === 'export' && (
             <div className="tb-popover" role="menu">
               <button
+                id="tb-export-project-menu"
+                type="button"
+                role="menuitem"
+                disabled={!activeProject}
+                onClick={() => { onExportProjectFile(); setOpenMenu(null); }}
+              >
+                <span>Guardar proyecto</span>
+                <span className="kbd">.fttx.json</span>
+              </button>
+              <button
                 id="tb-export-inventory"
                 type="button"
                 role="menuitem"
@@ -403,6 +505,7 @@ export default function TopToolbar({
                 <div className="shortcut-grid">
                   <span>Seleccionar / mover</span><kbd>V</kbd>
                   <span>Panel de elementos</span><kbd>S</kbd>
+                  <span>Proyectos</span><kbd>P</kbd>
                   <span>Agregar Nodo … Cliente</span><kbd>1–6</kbd>
                   <span>Trazar / Editar cable</span><kbd>C / E</kbd>
                   <span>Deshacer vértice</span><kbd>Ctrl+Z</kbd>

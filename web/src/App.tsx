@@ -31,6 +31,10 @@ import {
   NetElement,
   OsrmStatus,
   ProjectSettings,
+  ProjectSummary,
+  getActiveProjectId,
+  setActiveProjectId,
+  withProjectQuery,
 } from './api';
 
 const DEFAULT_PROJECT_SETTINGS: ProjectSettings = {
@@ -60,6 +64,7 @@ import ElementForm, { ElementFormValue } from './components/ElementForm';
 import InventoryModal from './components/InventoryModal';
 import BaseLayers from './components/BaseLayers';
 import MapSidebar from './components/MapSidebar';
+import ProjectsModal from './components/ProjectsModal';
 import TopToolbar, { Mode } from './components/TopToolbar';
 import UnifilarModal from './components/UnifilarModal';
 import {
@@ -233,8 +238,10 @@ function FitNow({ elements, mapCenter, fitSeq }: {
   fitSeq: number;
 }) {
   const map = useMap();
+  const lastSeqRef = useRef(0);
   useEffect(() => {
-    if (fitSeq === 0) return;
+    if (fitSeq === 0 || fitSeq === lastSeqRef.current) return;
+    lastSeqRef.current = fitSeq;
     if (elements.length) {
       const lats = elements.map(e => e.lat);
       const lngs = elements.map(e => e.lng);
@@ -276,6 +283,10 @@ function download(path: string) {
 }
 
 export default function App() {
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [activeProjectId, setActiveProjectIdState] = useState<number | null>(null);
+  const [projectsModalOpen, setProjectsModalOpen] = useState(false);
+  const projectFileRef = useRef<HTMLInputElement>(null);
   const [config, setConfig] = useState<AppConfig>({ googleMapsKey: null, mapCenter: null });
   const [configLoaded, setConfigLoaded] = useState(false);
   const [elements, setElements] = useState<NetElement[]>([]);
@@ -372,6 +383,15 @@ export default function App() {
   const [autoBudgetRefresh, setAutoBudgetRefresh] = useState(0);
   const [activeOltPortKey, setActiveOltPortKey] = useState<string | null>(null);
 
+  const activeProject = useMemo(
+    () => projects.find(p => p.id === activeProjectId) ?? null,
+    [projects, activeProjectId],
+  );
+
+  useEffect(() => {
+    document.title = activeProject ? `${activeProject.name} · FTTx` : 'FTTx Platform';
+  }, [activeProject]);
+
   const reload = useCallback(async () => {
     try {
       const [e, c] = await Promise.all([api.elements(), api.cables()]);
@@ -380,22 +400,178 @@ export default function App() {
       setLoaded(true);
       setNetworkVersion(v => v + 1);
       setError(null);
+      api.projects().then(setProjects).catch(() => {});
     } catch (err) {
       setError((err as Error).message);
     }
   }, []);
 
+  const switchProject = useCallback(async (id: number, fitAfter = true) => {
+    setActiveProjectId(id);
+    setActiveProjectIdState(id);
+    try { localStorage.setItem('fttx.activeProjectId', String(id)); } catch {}
+
+    setMode({ kind: 'select' });
+    setDraft(null);
+    setRoutePreview(null);
+    setNoPoles(null);
+    setGuide(null);
+    setOpenBox(null);
+    setBoxHistory([]);
+    setAttachTarget(null);
+    setUnifilarOpen(false);
+    setInventoryOpen(false);
+    setEditing(null);
+    setFlash(null);
+    setActiveOltPortKey(null);
+    setCoverage(null);
+    setActiveCovCandidateId(null);
+    setSelectedNapCoverage(null);
+    setShowAllNapCoverage(false);
+    setAllNapsCoverage(null);
+    setSelectedCableIds(new Set());
+    setDragElementPos(null);
+    setEditCable(null);
+    setEditVertex(null);
+    setEditHistory([]);
+    setDraggingVertex(null);
+    setDraggingMid(null);
+    setEditCableFromId(null);
+    setEditCableToId(null);
+    setPickingCableEnd(null);
+    setAmbiguousEndDrop(null);
+    setAmbiguousCableClick(null);
+    setError(null);
+
+    try {
+      const [e, c, s, list] = await Promise.all([
+        api.elements(),
+        api.cables(),
+        api.settings().catch(() => null),
+        api.projects().catch(() => null),
+      ]);
+      if (getActiveProjectId() !== id) return;
+      setElements(e);
+      setCables(c);
+      setLoaded(true);
+      setNetworkVersion(v => v + 1);
+      if (s) {
+        setProjectSettings(s);
+        setRadius(s.maxDropDistanceM);
+        setDropMargin(s.dropMarginM);
+        setCorridorWidth(s.streetCorridorWidthM);
+        setCoverageMode(s.coverageMode);
+      }
+      if (list) setProjects(list);
+      if (fitAfter) setFitSeq(f => f + 1);
+      const chosenName = (list ?? projects).find(p => p.id === id)?.name ?? `#${id}`;
+      setInfo(`Proyecto activo: ${chosenName}`);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }, [projects]);
+
+  const createProject = useCallback(async (name: string, description: string) => {
+    const created = await api.createProject({ name, description });
+    const list = await api.projects();
+    setProjects(list);
+    await switchProject(created.id, true);
+  }, [switchProject]);
+
+  const renameProject = useCallback(async (id: number, name: string, description: string) => {
+    await api.updateProject(id, { name, description });
+    const list = await api.projects();
+    setProjects(list);
+    setInfo(`Proyecto actualizado: ${name}`);
+  }, []);
+
+  const duplicateProject = useCallback(async (id: number) => {
+    const dup = await api.duplicateProject(id);
+    const list = await api.projects();
+    setProjects(list);
+    await switchProject(dup.id, true);
+  }, [switchProject]);
+
+  const deleteProject = useCallback(async (id: number) => {
+    await api.deleteProject(id);
+    const list = await api.projects();
+    setProjects(list);
+    if (id === activeProjectId && list[0]) {
+      await switchProject(list[0].id, true);
+    } else {
+      setInfo('Proyecto eliminado');
+    }
+  }, [activeProjectId, switchProject]);
+
+  const exportProjectFile = useCallback((id: number) => {
+    download(api.projectExportUrl(id));
+  }, []);
+
+  const importProjectFile = useCallback(async (file: File) => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(await file.text());
+    } catch {
+      throw new Error('El archivo seleccionado no es un JSON válido');
+    }
+    const res = await api.importProject(parsed);
+    const list = await api.projects();
+    setProjects(list);
+    await switchProject(res.project.id, true);
+    setInfo(`Proyecto "${res.project.name}" abierto (${res.imported.elements} elementos, ${res.imported.cables} cables)`);
+  }, [switchProject]);
+
   useEffect(() => {
-    reload();
-    api.config().then(c => { setConfig(c); setConfigLoaded(true); }).catch(() => setConfigLoaded(true));
-    api.settings().then(s => {
-      setProjectSettings(s);
-      setRadius(s.maxDropDistanceM);
-      setDropMargin(s.dropMarginM);
-      setCorridorWidth(s.streetCorridorWidthM);
-      setCoverageMode(s.coverageMode);
-    }).catch(() => {});
-  }, [reload]);
+    let cancelled = false;
+    (async () => {
+      try {
+        const [cfg, list] = await Promise.all([
+          api.config().catch(() => ({ googleMapsKey: null, mapCenter: null })),
+          api.projects(),
+        ]);
+        if (cancelled) return;
+        setConfig(cfg);
+        setConfigLoaded(true);
+        setProjects(list);
+
+        let savedId: number | null = null;
+        try {
+          const raw = localStorage.getItem('fttx.activeProjectId');
+          if (raw) savedId = Number(raw);
+        } catch {}
+        const chosen = (savedId != null && list.find(p => p.id === savedId)) || list[0] || null;
+        if (!chosen) return;
+        setActiveProjectId(chosen.id);
+        setActiveProjectIdState(chosen.id);
+        try { localStorage.setItem('fttx.activeProjectId', String(chosen.id)); } catch {}
+
+        const [e, c, s] = await Promise.all([
+          api.elements(),
+          api.cables(),
+          api.settings().catch(() => null),
+        ]);
+        if (cancelled) return;
+        setElements(e);
+        setCables(c);
+        setLoaded(true);
+        setNetworkVersion(v => v + 1);
+        setFitSeq(f => f + 1);
+        if (s) {
+          setProjectSettings(s);
+          setRadius(s.maxDropDistanceM);
+          setDropMargin(s.dropMarginM);
+          setCorridorWidth(s.streetCorridorWidthM);
+          setCoverageMode(s.coverageMode);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setConfigLoaded(true);
+          setError((err as Error).message);
+        }
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
 
   const checkOsrmStatus = useCallback(async () => {
     setOsrmChecking(true);
@@ -703,11 +879,19 @@ export default function App() {
   // Atajos de teclado estilo FiberQ + Google Earth
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && projectsModalOpen) {
+        setProjectsModalOpen(false);
+        return;
+      }
+      if (e.key === 'Escape' && attachTarget) {
+        setAttachTarget(null);
+        return;
+      }
       if (e.key === 'Escape' && inventoryOpen) {
         setInventoryOpen(false);
         return;
       }
-      if (openBox || editing || unifilarOpen || inventoryOpen) return;
+      if (openBox || editing || unifilarOpen || inventoryOpen || projectsModalOpen || attachTarget) return;
       const target = e.target as HTMLElement | null;
       const inEditable = !!target && (
         target.tagName === 'INPUT' ||
@@ -762,6 +946,7 @@ export default function App() {
       if (key === 'b') { switchMode(mode.kind === 'budget' ? { kind: 'select' } : { kind: 'budget' }); return; }
       if (key === 'u') { setUnifilarOpen(true); return; }
       if (key === 'n') { setInventoryOpen(true); return; }
+      if (key === 'p') { setProjectsModalOpen(true); return; }
       if (key === 'i') { switchMode({ kind: 'poles' }); return; }
       if (key === 'm') { setToolbarMinimized(m => !m); return; }
       if (key === 's') { setSidebarOpen(s => !s); return; }
@@ -777,6 +962,8 @@ export default function App() {
     editing,
     unifilarOpen,
     inventoryOpen,
+    projectsModalOpen,
+    attachTarget,
     draft,
     routePreview,
     noPoles,
@@ -1279,6 +1466,14 @@ export default function App() {
     <div className="app">
       {!toolbarMinimized && (
         <TopToolbar
+          projects={projects}
+          activeProject={activeProject}
+          onSwitchProject={id => void switchProject(id, true)}
+          onOpenProjectsModal={() => setProjectsModalOpen(true)}
+          onExportProjectFile={() => {
+            if (activeProjectId != null) exportProjectFile(activeProjectId);
+          }}
+          onTriggerImportProjectFile={() => projectFileRef.current?.click()}
           mode={mode}
           onSwitchMode={switchMode}
           sidebarOpen={sidebarOpen}
@@ -1297,7 +1492,7 @@ export default function App() {
           onOpenUnifilar={() => setUnifilarOpen(o => !o)}
           inventoryOpen={inventoryOpen}
           onOpenInventory={() => setInventoryOpen(o => !o)}
-          onExport={fmt => download(`/api/v1/export/map.${fmt}`)}
+          onExport={fmt => download(withProjectQuery(`/api/v1/export/map.${fmt}`))}
           onMinimize={() => setToolbarMinimized(true)}
         />
       )}
@@ -2612,6 +2807,33 @@ export default function App() {
           onClose={() => setAttachTarget(null)}
         />
       )}
+
+      {projectsModalOpen && (
+        <ProjectsModal
+          projects={projects}
+          activeProjectId={activeProjectId}
+          onSelectProject={id => switchProject(id, true)}
+          onCreateProject={createProject}
+          onRenameProject={renameProject}
+          onDuplicateProject={duplicateProject}
+          onDeleteProject={deleteProject}
+          onExportProject={exportProjectFile}
+          onImportProjectFile={importProjectFile}
+          onClose={() => setProjectsModalOpen(false)}
+        />
+      )}
+
+      <input
+        ref={projectFileRef}
+        type="file"
+        accept=".json,.fttx.json"
+        style={{ display: 'none' }}
+        onChange={e => {
+          const f = e.target.files?.[0];
+          if (f) void importProjectFile(f).catch(fail);
+          if (projectFileRef.current) projectFileRef.current.value = '';
+        }}
+      />
     </div>
   );
 }

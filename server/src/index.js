@@ -8,6 +8,8 @@ import { config } from './config.js';
 import { pool } from './db.js';
 import { migrate } from './migrate.js';
 import { seed } from './seed.js';
+import { resolveProjectFromRequest } from './project-context.js';
+import projectsRoutes from './routes/projects.js';
 import elementsRoutes from './routes/elements.js';
 import cablesRoutes from './routes/cables.js';
 import diagramRoutes from './routes/diagram.js';
@@ -41,6 +43,19 @@ app.get('/health', async (req, reply) => {
 });
 
 await app.register(async (api) => {
+  api.decorateRequest('projectId', null);
+  api.decorateRequest('projectName', null);
+  api.addHook('preHandler', async (req) => {
+    const pathname = new URL(req.raw.url || '/', 'http://localhost').pathname;
+    if (pathname === '/api/v1/config' || pathname === '/api/v1/projects' || pathname.startsWith('/api/v1/projects/')) {
+      return;
+    }
+    const proj = await resolveProjectFromRequest(req);
+    req.projectId = proj.id;
+    req.projectName = proj.name;
+  });
+
+  await api.register(projectsRoutes);
   await api.register(elementsRoutes);
   await api.register(cablesRoutes);
   await api.register(diagramRoutes);

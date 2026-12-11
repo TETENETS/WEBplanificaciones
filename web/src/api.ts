@@ -228,12 +228,56 @@ export interface InventoryResult {
   cables: InventoryCableRow[];
 }
 
+export interface ProjectSummary {
+  id: number;
+  name: string;
+  description: string;
+  created_at: string;
+  updated_at: string;
+  elements_count: number;
+  naps_count: number;
+  poles_count: number;
+  cables_count: number;
+  total_fiber_m: number;
+}
+
+export interface ProjectImportResult {
+  project: ProjectSummary;
+  imported: {
+    elements: number;
+    cables: number;
+    splitters: number;
+    equipment: number;
+    connections: number;
+    clients: number;
+  };
+}
+
 const BASE = '/api/v1';
 
+let activeProjectId: number | null = null;
+
+export function setActiveProjectId(id: number | null) {
+  activeProjectId = id != null && Number.isFinite(id) ? Number(id) : null;
+}
+
+export function getActiveProjectId() {
+  return activeProjectId;
+}
+
+export function withProjectQuery(url: string) {
+  if (activeProjectId == null) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}project_id=${encodeURIComponent(String(activeProjectId))}`;
+}
+
 async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (body) headers['Content-Type'] = 'application/json';
+  if (activeProjectId != null) headers['X-Project-Id'] = String(activeProjectId);
   const res = await fetch(BASE + path, {
     method,
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    headers: Object.keys(headers).length ? headers : undefined,
     body: body ? JSON.stringify(body) : undefined,
   });
   if (!res.ok) {
@@ -267,6 +311,19 @@ function covQs(opts: CoverageQueryOpts = {}) {
 }
 
 export const api = {
+  projects: () => req<ProjectSummary[]>('GET', '/projects'),
+  createProject: (p: { name: string; description?: string }) => req<ProjectSummary>('POST', '/projects', p),
+  updateProject: (id: number, p: Partial<{ name: string; description: string }>) =>
+    req<ProjectSummary>('PATCH', `/projects/${id}`, p),
+  deleteProject: (id: number) => req<void>('DELETE', `/projects/${id}`),
+  duplicateProject: (id: number, name?: string) =>
+    req<ProjectSummary>('POST', `/projects/${id}/duplicate`, name ? { name } : {}),
+  importProject: (
+    snapshot: unknown,
+    opts?: { name?: string; description?: string; replaceProjectId?: number },
+  ) => req<ProjectImportResult>('POST', '/projects/import', { snapshot, ...opts }),
+  projectExportUrl: (id: number) => `${BASE}/projects/${id}/export`,
+
   config: () => req<AppConfig>('GET', '/config'),
   settings: () => req<ProjectSettings>('GET', '/settings'),
   updateSettings: (p: Partial<Omit<ProjectSettings, 'osrmConfigured'>>) => req<ProjectSettings>('PATCH', '/settings', p),

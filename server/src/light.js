@@ -24,15 +24,33 @@ export function parseKey(key) {
   return { t, id: Number(id), port: port === undefined ? 0 : Number(port) };
 }
 
-export async function loadNetwork() {
+export async function loadNetwork(projectId = null) {
+  const hasProj = projectId != null;
+  const p = hasProj ? [projectId] : [];
   const [fib, con, spl, eq, cab, els] = await Promise.all([
-    query('SELECT id, cable_id, number, tube, color, tube_color FROM fibers'),
-    query('SELECT * FROM connections'),
-    query('SELECT id, element_id, name, ratio, level FROM splitters'),
-    query('SELECT id, element_id, kind, name, slots, ports, properties FROM equipment'),
-    query(`SELECT id, name, fiber_count, fibers_per_tube, from_element_id, to_element_id, attenuation_db_km::float8 AS att,
-                  ST_Length(geom::geography) AS length_m FROM cables`),
-    query('SELECT id, type, name, status, ST_X(geom) AS lng, ST_Y(geom) AS lat FROM elements'),
+    query(hasProj
+      ? `SELECT f.id, f.cable_id, f.number, f.tube, f.color, f.tube_color
+           FROM fibers f JOIN cables c ON c.id = f.cable_id WHERE c.project_id = $1`
+      : 'SELECT id, cable_id, number, tube, color, tube_color FROM fibers', p),
+    query(hasProj
+      ? `SELECT cn.* FROM connections cn JOIN elements e ON e.id = cn.element_id WHERE e.project_id = $1`
+      : 'SELECT * FROM connections', p),
+    query(hasProj
+      ? `SELECT s.id, s.element_id, s.name, s.ratio, s.level
+           FROM splitters s JOIN elements e ON e.id = s.element_id WHERE e.project_id = $1`
+      : 'SELECT id, element_id, name, ratio, level FROM splitters', p),
+    query(hasProj
+      ? `SELECT q.id, q.element_id, q.kind, q.name, q.slots, q.ports, q.properties
+           FROM equipment q JOIN elements e ON e.id = q.element_id WHERE e.project_id = $1`
+      : 'SELECT id, element_id, kind, name, slots, ports, properties FROM equipment', p),
+    query(hasProj
+      ? `SELECT id, name, fiber_count, fibers_per_tube, from_element_id, to_element_id, attenuation_db_km::float8 AS att,
+                ST_Length(geom::geography) AS length_m FROM cables WHERE project_id = $1`
+      : `SELECT id, name, fiber_count, fibers_per_tube, from_element_id, to_element_id, attenuation_db_km::float8 AS att,
+                ST_Length(geom::geography) AS length_m FROM cables`, p),
+    query(hasProj
+      ? 'SELECT id, type, name, status, ST_X(geom) AS lng, ST_Y(geom) AS lat FROM elements WHERE project_id = $1'
+      : 'SELECT id, type, name, status, ST_X(geom) AS lng, ST_Y(geom) AS lat FROM elements', p),
   ]);
   const net = {
     fibers: new Map(fib.rows.map(r => [r.id, r])),

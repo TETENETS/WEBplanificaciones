@@ -1,6 +1,7 @@
 import zlib from 'node:zlib';
 import { query } from '../db.js';
 import { normalizeOsrmUrl } from '../coverage.js';
+import { slugifyProjectName } from '../projects.js';
 
 const TYPE_INFO = {
   NODO: { folder: 'Nodos principales', color: 'ff7a1f6d', scale: 1.3 },
@@ -19,10 +20,13 @@ function extendedData(obj) {
   return `<ExtendedData>${entries.map(([k, v]) => `<Data name="${esc(k)}"><value>${esc(v)}</value></Data>`).join('')}</ExtendedData>`;
 }
 
-export async function buildKml() {
+export async function buildKml(projectId = null, projectName = 'Red FTTx') {
+  const hasProj = projectId != null;
+  const params = hasProj ? [projectId] : [];
+  const where = hasProj ? 'WHERE project_id = $1' : '';
   const [els, cabs] = await Promise.all([
-    query(`SELECT id, type, name, status, properties, ST_X(geom) AS lng, ST_Y(geom) AS lat FROM elements ORDER BY type, name`),
-    query(`SELECT id, name, fiber_count, ST_Length(geom::geography) AS length_m, ST_AsGeoJSON(geom)::json AS g FROM cables ORDER BY name`),
+    query(`SELECT id, type, name, status, properties, ST_X(geom) AS lng, ST_Y(geom) AS lat FROM elements ${where} ORDER BY type, name`, params),
+    query(`SELECT id, name, fiber_count, ST_Length(geom::geography) AS length_m, ST_AsGeoJSON(geom)::json AS g FROM cables ${where} ORDER BY name`, params),
   ]);
   const styles = Object.entries(TYPE_INFO).map(([t, s]) => `
     <Style id="t-${t}"><IconStyle><color>${s.color}</color><scale>${s.scale}</scale>
@@ -45,7 +49,7 @@ export async function buildKml() {
       </Placemark>`).join('');
 
   return `<?xml version="1.0" encoding="UTF-8"?>
-<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>Red FTTx</name>${styles}
+<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>${esc(projectName || 'Red FTTx')}</name>${styles}
 ${folders}${cables ? `<Folder><name>Cables</name>${cables}</Folder>` : ''}
 </Document></kml>`;
 }
@@ -89,15 +93,17 @@ export function zipSingle(filename, content) {
 
 export default async function exportRoutes(app) {
   app.get('/export/map.kml', async (req, reply) => {
+    const slug = slugifyProjectName(req.projectName);
     reply.header('Content-Type', 'application/vnd.google-earth.kml+xml; charset=utf-8');
-    reply.header('Content-Disposition', 'attachment; filename="red-fttx.kml"');
-    return buildKml();
+    reply.header('Content-Disposition', `attachment; filename="${slug}.kml"`);
+    return buildKml(req.projectId, req.projectName || 'Red FTTx');
   });
 
   app.get('/export/map.kmz', async (req, reply) => {
-    const kmz = zipSingle('doc.kml', await buildKml());
+    const slug = slugifyProjectName(req.projectName);
+    const kmz = zipSingle('doc.kml', await buildKml(req.projectId, req.projectName || 'Red FTTx'));
     reply.header('Content-Type', 'application/vnd.google-earth.kmz');
-    reply.header('Content-Disposition', 'attachment; filename="red-fttx.kmz"');
+    reply.header('Content-Disposition', `attachment; filename="${slug}.kmz"`);
     return reply.send(kmz);
   });
 

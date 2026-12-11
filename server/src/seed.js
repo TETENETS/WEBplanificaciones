@@ -11,15 +11,22 @@ export async function seed(log = console) {
   if (rows[0].n > 0) { log.info('seed: la base ya tiene datos, se omite'); return; }
 
   await tx(async (c) => {
+    const projRes = await c.query('SELECT id FROM projects ORDER BY id LIMIT 1');
+    const projectId = projRes.rows[0]?.id ?? (
+      await c.query(
+        `INSERT INTO projects (name, description) VALUES ('Proyecto Principal', 'Despliegue inicial') RETURNING id`,
+      )
+    ).rows[0].id;
+
     const el = async (type, name, [lng, lat], properties = {}) => (await c.query(
-      `INSERT INTO elements (type, name, status, properties, geom)
-       VALUES ($1,$2,'implantado',$3, ST_SetSRID(ST_MakePoint($4,$5),4326)) RETURNING id`,
-      [type, name, properties, lng, lat])).rows[0].id;
+      `INSERT INTO elements (project_id, type, name, status, properties, geom)
+       VALUES ($1,$2,$3,'implantado',$4, ST_SetSRID(ST_MakePoint($5,$6),4326)) RETURNING id`,
+      [projectId, type, name, properties, lng, lat])).rows[0].id;
     const cable = async (name, n, from, to, coords) => {
       const id = (await c.query(
-        `INSERT INTO cables (name, fiber_count, from_element_id, to_element_id, geom)
-         VALUES ($1,$2,$3,$4, ST_SetSRID(ST_GeomFromGeoJSON($5),4326)) RETURNING id`,
-        [name, n, from, to, JSON.stringify({ type: 'LineString', coordinates: coords })])).rows[0].id;
+        `INSERT INTO cables (project_id, name, fiber_count, from_element_id, to_element_id, geom)
+         VALUES ($1,$2,$3,$4,$5, ST_SetSRID(ST_GeomFromGeoJSON($6),4326)) RETURNING id`,
+        [projectId, name, n, from, to, JSON.stringify({ type: 'LineString', coordinates: coords })])).rows[0].id;
       const fibers = [];
       for (let i = 1; i <= n; i++) {
         const fc = fiberColor(i);
@@ -102,8 +109,8 @@ export async function seed(log = console) {
 
     await c.query(`UPDATE fibers SET status='ocupado' WHERE id = ANY($1)`, [[feeder[0], d1[0], d2[0], drop[0]]]);
     await c.query(
-      `INSERT INTO clients (name, address, element_id, port, geom)
-       VALUES ('Cliente demo', 'Calle Falsa 123', $1, 1, ST_SetSRID(ST_MakePoint($2,$3),4326))`, [cto1, ...P.cli]);
+      `INSERT INTO clients (project_id, name, address, element_id, port, geom)
+       VALUES ($1, 'Cliente demo', 'Calle Falsa 123', $2, 1, ST_SetSRID(ST_MakePoint($3,$4),4326))`, [projectId, cto1, ...P.cli]);
   });
   log.info('seed: red de ejemplo cargada');
 }

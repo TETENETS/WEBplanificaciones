@@ -57,8 +57,8 @@ export function planEndpointPatch({ current, body = {}, elementCoords = new Map(
 }
 
 export default async function cablesRoutes(app) {
-  app.get('/cables', async () => {
-    const { rows } = await query(`SELECT ${COLS} FROM cables ORDER BY id`);
+  app.get('/cables', async (req) => {
+    const { rows } = await query(`SELECT ${COLS} FROM cables WHERE project_id = $1 ORDER BY id`, [req.projectId]);
     return {
       type: 'FeatureCollection',
       features: rows.map(({ geometry, ...p }) => ({ type: 'Feature', id: p.id, geometry, properties: p })),
@@ -66,7 +66,11 @@ export default async function cablesRoutes(app) {
   });
 
   app.get('/cables/:id/fibers', async (req) => {
-    const { rows } = await query('SELECT * FROM fibers WHERE cable_id=$1 ORDER BY number', [req.params.id]);
+    const { rows } = await query(
+      `SELECT f.* FROM fibers f JOIN cables c ON c.id = f.cable_id
+        WHERE f.cable_id = $1 AND c.project_id = $2 ORDER BY f.number`,
+      [req.params.id, req.projectId],
+    );
     return rows;
   });
 
@@ -93,24 +97,36 @@ export default async function cablesRoutes(app) {
     const b = req.body;
     const perTube = b.fibers_per_tube || 12;
     const cable = await tx(async (c) => {
+      const targetIds = [...new Set([b.from_element_id, b.to_element_id].filter((id) => id != null))];
+      if (targetIds.length) {
+        const elChk = await c.query(
+          `SELECT id FROM elements WHERE project_id = $1 AND id = ANY($2::int[])`,
+          [req.projectId, targetIds],
+        );
+        if (elChk.rows.length !== targetIds.length) {
+          const e = new Error('Elemento de origen o destino no pertenece al proyecto');
+          e.statusCode = 404;
+          throw e;
+        }
+      }
       const params = [
-        b.name, b.fiber_count, perTube, b.attenuation_db_km ?? null,
+        req.projectId, b.name, b.fiber_count, perTube, b.attenuation_db_km ?? null,
         b.from_element_id ?? null, b.to_element_id ?? null, b.status ?? 'no_implantado', b.properties || {},
       ];
       let geomSql;
       if (b.coordinates?.length >= 2) {
         params.push(JSON.stringify({ type: 'LineString', coordinates: b.coordinates }));
-        geomSql = 'ST_SetSRID(ST_GeomFromGeoJSON($9), 4326)';
+        geomSql = 'ST_SetSRID(ST_GeomFromGeoJSON($10), 4326)';
       } else if (b.from_element_id && b.to_element_id) {
-        geomSql = '(SELECT ST_MakeLine(a.geom, z.geom) FROM elements a, elements z WHERE a.id=$5 AND z.id=$6)';
+        geomSql = '(SELECT ST_MakeLine(a.geom, z.geom) FROM elements a, elements z WHERE a.id=$6 AND z.id=$7 AND a.project_id=$1 AND z.project_id=$1)';
       } else {
         const e = new Error('Indique coordinates o from_element_id y to_element_id');
         e.statusCode = 400;
         throw e;
       }
       const { rows } = await c.query(
-        `INSERT INTO cables (name, fiber_count, fibers_per_tube, attenuation_db_km, from_element_id, to_element_id, status, properties, geom)
-         VALUES ($1, $2, $3, COALESCE($4, 0.35), $5, $6, $7, $8, ${geomSql}) RETURNING id`,
+        `INSERT INTO cables (project_id, name, fiber_count, fibers_per_tube, attenuation_db_km, from_element_id, to_element_id, status, properties, geom)
+         VALUES ($1, $2, $3, $4, COALESCE($5, 0.35), $6, $7, $8, $9, ${geomSql}) RETURNING id`,
         params,
       );
       const id = rows[0].id;
@@ -151,8 +167,8 @@ export default async function cablesRoutes(app) {
     const outcome = await tx(async (db) => {
       const curQ = await db.query(
         `SELECT id, from_element_id, to_element_id, ST_AsGeoJSON(geom)::json AS geometry
-           FROM cables WHERE id = $1`,
-        [req.params.id],
+           FROM cables WHERE id = $1 AND project_id = $2`,
+        [req.params.id, req.projectId],
       );
       const cur = curQ.rows[0];
       if (!cur) return { status: 404, body: { error: 'No encontrado' } };
@@ -162,12 +178,12 @@ export default async function cablesRoutes(app) {
       if (targetIds.length) {
         const elQ = await db.query(
           `SELECT id, ST_X(geom)::float8 AS lng, ST_Y(geom)::float8 AS lat
-             FROM elements WHERE id = ANY($1::int[])`,
-          [targetIds],
+             FROM elements WHERE project_id = $1 AND id = ANY($2::int[])`,
+          [req.projectId, targetIds],
         );
         for (const r of elQ.rows) elementCoords.set(r.id, { lng: r.lng, lat: r.lat });
         const missing = targetIds.find((id) => !elementCoords.has(id));
-        if (missing !== undefined) return { status: 404, body: { error: `Elemento #${missing} no encontrado` } };
+        if (missing !== undefined) return { status: 404, body: { error: `Elemento #${missing} no encontrado en el proyecto` } };
       }
 
       const plan = planEndpointPatch({
@@ -217,9 +233,9 @@ export default async function cablesRoutes(app) {
         sets.push(`geom = ST_SetSRID(ST_GeomFromGeoJSON($${args.length}), 4326)`);
       }
       if (!sets.length) return { status: 400, body: { error: 'Sin campos para actualizar' } };
-      args.push(req.params.id);
+      args.push(req.params.id, req.projectId);
       const { rows } = await db.query(
-        `UPDATE cables SET ${sets.join(', ')} WHERE id = $${args.length} RETURNING ${COLS}`,
+        `UPDATE cables SET ${sets.join(', ')} WHERE id = $${args.length - 1} AND project_id = $${args.length} RETURNING ${COLS}`,
         args,
       );
       if (!rows[0]) return { status: 404, body: { error: 'No encontrado' } };
@@ -231,7 +247,9 @@ export default async function cablesRoutes(app) {
   // Convierte los vértices intermedios del cable en postes (elementos POSTE), sin alterar el trazado.
   app.post('/cables/:id/points-to-poles', async (req, reply) => {
     const { rows } = await query(
-      `SELECT ST_AsGeoJSON(geom)::json AS g FROM cables WHERE id = $1`, [req.params.id]);
+      `SELECT ST_AsGeoJSON(geom)::json AS g FROM cables WHERE id = $1 AND project_id = $2`,
+      [req.params.id, req.projectId],
+    );
     const cable = rows[0];
     if (!cable) return reply.code(404).send({ error: 'No encontrado' });
     const coords = cable.g?.coordinates;
@@ -243,16 +261,16 @@ export default async function cablesRoutes(app) {
       for (let i = 1; i < coords.length - 1; i++) {
         const [lng, lat] = coords[i];
         const name = `P-C${req.params.id}-${i}`;
-        // No duplica postes que ya existan a menos de 3 m.
+        // No duplica postes que ya existan a menos de 3 m en el proyecto.
         const dup = await c.query(
           `SELECT 1 FROM elements
-            WHERE type='POSTE' AND ST_DWithin(geom::geography, ST_SetSRID(ST_MakePoint($1,$2),4326)::geography, 3) LIMIT 1`,
-          [lng, lat]);
+            WHERE project_id=$3 AND type='POSTE' AND ST_DWithin(geom::geography, ST_SetSRID(ST_MakePoint($1,$2),4326)::geography, 3) LIMIT 1`,
+          [lng, lat, req.projectId]);
         if (dup.rowCount) continue;
         await c.query(
-          `INSERT INTO elements (type, name, status, properties, geom)
-           VALUES ('POSTE', $1, 'no_implantado', $2, ST_SetSRID(ST_MakePoint($3,$4),4326))`,
-          [name, {}, lng, lat]);
+          `INSERT INTO elements (project_id, type, name, status, properties, geom)
+           VALUES ($1, 'POSTE', $2, 'no_implantado', $3, ST_SetSRID(ST_MakePoint($4,$5),4326))`,
+          [req.projectId, name, {}, lng, lat]);
         created++;
       }
     });
@@ -261,6 +279,8 @@ export default async function cablesRoutes(app) {
 
   app.delete('/cables/:id', async (req, reply) => {
     await tx(async (c) => {
+      const own = await c.query('SELECT id FROM cables WHERE id=$1 AND project_id=$2', [req.params.id, req.projectId]);
+      if (!own.rows[0]) return;
       // Al borrar el cable sus hilos se eliminan en cascada; hay que limpiar antes las
       // conexiones lógicas que apuntan a esos hilos para no dejar referencias huérfanas.
       await c.query(
@@ -269,7 +289,7 @@ export default async function cablesRoutes(app) {
            OR (b_kind = 'fiber' AND b_id IN (SELECT id FROM fibers WHERE cable_id = $1))`,
         [req.params.id],
       );
-      await c.query('DELETE FROM cables WHERE id=$1', [req.params.id]);
+      await c.query('DELETE FROM cables WHERE id=$1 AND project_id=$2', [req.params.id, req.projectId]);
     });
     return reply.code(204).send();
   });

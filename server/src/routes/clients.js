@@ -5,9 +5,9 @@ const COLS = `id, name, address, external_id, element_id, splitter_id, port, sta
 
 export default async function clientsRoutes(app) {
   app.get('/clients', async (req) => {
-    const params = [];
-    let where = '';
-    if (req.query.external_id) { params.push(req.query.external_id); where = 'WHERE external_id=$1'; }
+    const params = [req.projectId];
+    let where = 'WHERE project_id = $1';
+    if (req.query.external_id) { params.push(req.query.external_id); where += ' AND external_id = $2'; }
     const { rows } = await query(`SELECT ${COLS} FROM clients ${where} ORDER BY id`, params);
     return {
       type: 'FeatureCollection',
@@ -37,15 +37,15 @@ export default async function clientsRoutes(app) {
   }, async (req, reply) => {
     const b = req.body;
     const { rows } = await query(
-      `INSERT INTO clients (name, address, external_id, element_id, splitter_id, port, geom)
-       VALUES ($1,$2,$3,$4,$5,$6, ST_SetSRID(ST_MakePoint($7,$8),4326)) RETURNING ${COLS}`,
-      [b.name, b.address ?? null, b.external_id ?? null, b.element_id ?? null,
+      `INSERT INTO clients (project_id, name, address, external_id, element_id, splitter_id, port, geom)
+       VALUES ($1,$2,$3,$4,$5,$6,$7, ST_SetSRID(ST_MakePoint($8,$9),4326)) RETURNING ${COLS}`,
+      [req.projectId, b.name, b.address ?? null, b.external_id ?? null, b.element_id ?? null,
         b.splitter_id ?? null, b.port ?? null, b.lng, b.lat]);
     return reply.code(201).send(rows[0]);
   });
 
   app.delete('/clients/:id', async (req, reply) => {
-    await query('DELETE FROM clients WHERE id=$1', [req.params.id]);
+    await query('DELETE FROM clients WHERE id=$1 AND project_id=$2', [req.params.id, req.projectId]);
     return reply.code(204).send();
   });
 }

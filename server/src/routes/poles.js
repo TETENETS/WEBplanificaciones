@@ -76,7 +76,7 @@ export default async function polesRoutes(app) {
     } catch (e) {
       return reply.code(400).send({ error: e.message });
     }
-    const { rows: existing } = await query('SELECT name FROM elements WHERE type=$1', [type]);
+    const { rows: existing } = await query('SELECT name FROM elements WHERE type=$1 AND project_id=$2', [type, req.projectId]);
     const names = new Set(existing.map(r => r.name.toLowerCase()));
     let inserted = 0;
     let skipped = 0;
@@ -85,9 +85,9 @@ export default async function polesRoutes(app) {
         if (req.body.skipDuplicates && names.has(p.name.toLowerCase())) { skipped++; continue; }
         names.add(p.name.toLowerCase());
         await c.query(
-          `INSERT INTO elements (type, name, status, properties, geom)
-           VALUES ($1, $2, $3, $4, ST_SetSRID(ST_MakePoint($5, $6), 4326))`,
-          [type, p.name, req.body.status || 'no_implantado', p.properties, p.lng, p.lat]);
+          `INSERT INTO elements (project_id, type, name, status, properties, geom)
+           VALUES ($1, $2, $3, $4, $5, ST_SetSRID(ST_MakePoint($6, $7), 4326))`,
+          [req.projectId, type, p.name, req.body.status || 'no_implantado', p.properties, p.lng, p.lat]);
         inserted++;
       }
     });
@@ -128,7 +128,8 @@ export default async function polesRoutes(app) {
   }, async (req, reply) => {
     const { from_element_id: a, to_element_id: b, max_span_m: maxSpan } = req.body;
     const ends = (await query(
-      `SELECT id, name, ST_X(geom) AS lng, ST_Y(geom) AS lat FROM elements WHERE id = ANY($1)`, [[a, b]])).rows;
+      `SELECT id, name, ST_X(geom) AS lng, ST_Y(geom) AS lat FROM elements WHERE project_id=$1 AND id = ANY($2)`,
+      [req.projectId, [a, b]])).rows;
     const from = ends.find(e => e.id === a);
     const to = ends.find(e => e.id === b);
     if (!from || !to) return reply.code(404).send({ error: 'Elemento de origen o destino no encontrado' });
@@ -145,10 +146,10 @@ export default async function polesRoutes(app) {
     const buffer = Math.max(300, straight * 0.6, street ? (street.distance_m - straight) * 0.6 : 0);
     const { rows: poles } = await query(
       `SELECT id, name, ST_X(geom) AS lng, ST_Y(geom) AS lat FROM elements
-        WHERE type='POSTE' AND id <> ALL($5) AND ST_DWithin(geom::geography,
+        WHERE project_id=$7 AND type='POSTE' AND id <> ALL($5) AND ST_DWithin(geom::geography,
           ST_MakeLine(ST_SetSRID(ST_MakePoint($1,$2),4326), ST_SetSRID(ST_MakePoint($3,$4),4326))::geography, $6)
         LIMIT 3000`,
-      [from.lng, from.lat, to.lng, to.lat, [a, b], buffer]);
+      [from.lng, from.lat, to.lng, to.lat, [a, b], buffer, req.projectId]);
     if (!poles.length) {
       return reply.code(422).send({
         code: 'NO_POLES', ...theory,
