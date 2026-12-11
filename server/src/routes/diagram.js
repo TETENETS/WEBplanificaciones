@@ -369,17 +369,23 @@ export default async function diagramRoutes(app) {
   });
 
   app.delete('/connections/:id', async (req, reply) => {
-    const { rows } = await query('DELETE FROM connections WHERE id=$1 RETURNING *', [req.params.id]);
-    const c = rows[0];
-    if (c) {
+    const connId = Number(req.params.id);
+    if (!Number.isInteger(connId) || connId <= 0) {
+      return reply.code(400).send({ error: 'ID de conexión inválido' });
+    }
+    await tx(async (db) => {
+      const { rows } = await db.query('DELETE FROM connections WHERE id=$1 RETURNING *', [connId]);
+      const c = rows[0];
+      if (!c) return;
       const ids = [c.a_kind === 'fiber' && c.a_id, c.b_kind === 'fiber' && c.b_id].filter(Boolean);
       if (ids.length) {
-        await query(
-          `UPDATE fibers f SET status='libre' WHERE f.id = ANY($1) AND NOT EXISTS (
+        await db.query(
+          `UPDATE fibers f SET status='libre' WHERE f.id = ANY($1::int[]) AND NOT EXISTS (
              SELECT 1 FROM connections x WHERE (x.a_kind='fiber' AND x.a_id=f.id) OR (x.b_kind='fiber' AND x.b_id=f.id))`,
-          [ids]);
+          [ids],
+        );
       }
-    }
+    });
     return reply.code(204).send();
   });
 

@@ -102,6 +102,7 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
   const [flash, setFlash] = useState<FlashlightResult | null>(null);
   const [toolModal, setToolModal] = useState<'equipment' | 'splitter' | 'flashlight' | 'batch' | null>(null);
   const [batchMode, setBatchMode] = useState(false);
+  const [disconnectMode, setDisconnectMode] = useState(false);
   const [batchKind, setBatchKind] = useState<'fusion' | 'conector'>('fusion');
   const [batchA, setBatchA] = useState<End[]>([]);
   const [batchB, setBatchB] = useState<End[]>([]);
@@ -139,6 +140,7 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
     setBatchA([]);
     setBatchB([]);
     setBatchMode(false);
+    setDisconnectMode(false);
     setToolModal(null);
     setUndoStack([]);
     setErr(null);
@@ -226,11 +228,67 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
     return s;
   }, [d]);
 
+  const connByEndKey = useMemo(() => {
+    const m = new Map<string, Connection>();
+    d?.connections.forEach(c => {
+      m.set(endKey({ kind: c.a_kind, id: c.a_id, port: c.a_port }), c);
+      m.set(endKey({ kind: c.b_kind, id: c.b_id, port: c.b_port }), c);
+    });
+    return m;
+  }, [d]);
+
   const fiberById = useMemo(() => {
     const m = new Map<number, Fiber>();
     d?.cables.forEach(c => c.fibers.forEach(f => m.set(f.id, f)));
     return m;
   }, [d]);
+
+  const formatEndLabel = useCallback((kind: EndKind, id: number, port: number): string => {
+    if (!d) return `${kind}#${id}`;
+    if (kind === 'fiber') {
+      const f = fiberById.get(id);
+      const cab = f && d.cables.find(c => c.id === f.cable_id);
+      return f ? `${cab?.name ?? 'Cable'} · F${f.number}` : `Hilo #${id}`;
+    }
+    if (kind === 'splitter_in' || kind === 'splitter_out') {
+      const sp = d.splitters.find(s => s.id === id);
+      const base = sp?.name ?? `Splitter #${id}`;
+      return kind === 'splitter_in' ? `${base} (entrada)` : `${base} · S${port}`;
+    }
+    const eq = d.equipment.find(e => e.id === id);
+    if (!eq) return `Equipo #${id}`;
+    if (eq.kind === 'OLT') return `${eq.name} PON ${port}`;
+    if (eq.kind === 'ODF') return `${eq.name} ${port > 1000 ? `B${port - 1000}` : `A${port}`}`;
+    return eq.name;
+  }, [d, fiberById]);
+
+  const disconnectConnection = useCallback(async (connId: number) => {
+    if (busy) return;
+    setErr(null);
+    setBusy(true);
+    try {
+      const target = d?.connections.find(c => c.id === connId);
+      await api.disconnect(connId);
+      if (target) {
+        setUndoStack(s => [...s, {
+          type: 'delete',
+          conn: {
+            a_kind: target.a_kind, a_id: target.a_id, a_port: target.a_port,
+            b_kind: target.b_kind, b_id: target.b_id, b_port: target.b_port,
+            kind: target.kind,
+          },
+        }]);
+      }
+      setSel(s => (s?.type === 'conn' && s.id === connId ? null : s));
+      setPending(null);
+      setFlash(null);
+      await load();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }, [busy, d, load]);
 
   const litConns = useMemo(() => new Set(flash?.connections ?? []), [flash]);
 
@@ -243,13 +301,38 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
   };
 
   const clickEnd = async (e: End) => {
-    setSel(null);
+    setErr(null);
+    const existing = connByEndKey.get(endKey(e));
+    if (disconnectMode) {
+      if (existing) void disconnectConnection(existing.id);
+      return;
+    }
     if (batchMode) {
+      if (existing) {
+        setErr('Ese extremo ya está conectado. Desconéctalo primero antes de usarlo en conexión múltiple.');
+        setSel({ type: 'conn', id: existing.id });
+        return;
+      }
       if (batchA.length === batchB.length) setBatchA(s => [...s, e]);
       else setBatchB(s => [...s, e]);
       return;
     }
-    if (flashMode) { runFlash(e); return; }
+    if (flashMode) {
+      setSel(null);
+      runFlash(e);
+      return;
+    }
+    if (existing) {
+      if (!pending) {
+        setSel({ type: 'conn', id: existing.id });
+      } else {
+        setPending(null);
+        setSel({ type: 'conn', id: existing.id });
+        setErr('Ese extremo ya está conectado. Haz clic en la × roja sobre la línea, pulsa Supr o usa ✂ Desconectar para quitarlo primero.');
+      }
+      return;
+    }
+    setSel(null);
     if (!pending) { setPending(e); return; }
     if (endKey(pending) === endKey(e)) { setPending(null); return; }
     setBusy(true);
@@ -384,22 +467,14 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
 
   const deleteSelected = useCallback(async () => {
     if (!sel || busy) return;
+    if (sel.type === 'conn') {
+      await disconnectConnection(sel.id);
+      return;
+    }
+    setErr(null);
     setBusy(true);
     try {
-      if (sel.type === 'conn') {
-        const target = d?.connections.find(c => c.id === sel.id);
-        await api.disconnect(sel.id);
-        if (target) {
-          setUndoStack(s => [...s, {
-            type: 'delete',
-            conn: {
-              a_kind: target.a_kind, a_id: target.a_id, a_port: target.a_port,
-              b_kind: target.b_kind, b_id: target.b_id, b_port: target.b_port,
-              kind: target.kind,
-            },
-          }]);
-        }
-      } else if (sel.type === 'spl') {
+      if (sel.type === 'spl') {
         await api.deleteSplitter(sel.id);
         setUndoStack([]);
       } else {
@@ -414,7 +489,7 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
     } finally {
       setBusy(false);
     }
-  }, [sel, busy, d, load]);
+  }, [sel, busy, disconnectConnection, load]);
 
   const undoLast = useCallback(async () => {
     if (!undoStack.length || busy) return;
@@ -456,10 +531,11 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
       }
       if (e.key === 'Escape') {
         e.preventDefault();
-        if (pending || sel || batchMode) {
+        if (pending || sel || batchMode || disconnectMode) {
           setPending(null);
           setSel(null);
           setBatchMode(false);
+          setDisconnectMode(false);
           setBatchA([]);
           setBatchB([]);
         } else {
@@ -469,7 +545,7 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [toolModal, undoLast, sel, deleteSelected, pending, batchMode, onClose]);
+  }, [toolModal, undoLast, sel, deleteSelected, pending, batchMode, disconnectMode, onClose]);
 
   /** Color TIA-598 de un extremo (hilo, pata de splitter o puerto PON), si lo tiene */
   const endColor = (kind: EndKind, id: number, port: number): TiaColor | null => {
@@ -501,13 +577,24 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
     const inFlash = flash && sk in flash.ends;
     const isPending = pending && endKey(pending) === k;
     const inBatch = batchA.some(x => endKey(x) === k) || batchB.some(x => endKey(x) === k);
+    const existingConn = connByEndKey.get(k);
     const cls = ['end', connectedKeys.has(k) ? 'connected' : '', lit ? 'lit' : '', inFlash ? 'flash' : '', isPending ? 'pending' : '', inBatch ? 'batch' : ''].join(' ');
     return (
       <circle key={k} cx={p.x} cy={p.y} r={isPending ? 6 : 4.5} className={cls}
         onMouseDown={ev => ev.stopPropagation()}
         onClick={ev => { ev.stopPropagation(); clickEnd(e); }}
+        onContextMenu={ev => {
+          if (!existingConn) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          void disconnectConnection(existingConn.id);
+        }}
         onDoubleClick={ev => ev.stopPropagation()}>
-        <title>{label ? `${label} · ` : ''}{lit ? `Con señal${power != null ? `: ${power} dBm` : ''}` : 'Sin señal'}</title>
+        <title>
+          {label ? `${label} · ` : ''}
+          {lit ? `Con señal${power != null ? `: ${power} dBm` : ''}` : 'Sin señal'}
+          {existingConn ? ' · Conectado (clic para seleccionar, clic derecho para desconectar)' : ''}
+        </title>
       </circle>
     );
   };
@@ -561,18 +648,20 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
     }
     if (ev.button !== 0) return;
     const target = ev.target as Element | null;
-    if (target?.closest('.cable-group, .splitter, .equipment, .end, .conn, button, a, input, select')) return;
+    if (target?.closest('.cable-group, .splitter, .equipment, .end, .conn, .conn-del-btn, button, a, input, select')) return;
     panRef.current = { startX: ev.clientX, startY: ev.clientY, scrollLeft: el.scrollLeft, scrollTop: el.scrollTop, moved: false };
     setIsPanning(true);
   };
 
-  const hint = batchMode
-    ? `Conexión múltiple (${batchKind}): haz clic en un extremo de origen y luego en su destino; repite por cada par.`
-    : flashMode
-      ? `Linterna: haz clic en un puerto de OLT, un hilo o un splitter para iluminar el recorrido ${direction === 'down' ? 'hacia los clientes' : 'hacia el nodo'}.`
-      : pending
-        ? 'Ahora haz clic en el extremo de destino (o en el mismo para cancelar).'
-        : 'Arrastra cables, splitters o equipos · Arrastra el fondo para mover · Ctrl+Rueda para zoom · Doble clic en cable abre el otro extremo.';
+  const hint = disconnectMode
+    ? 'Modo desconectar: haz clic en cualquier línea de conexión o punto conectado para quitarla al instante (Esc para salir).'
+    : batchMode
+      ? `Conexión múltiple (${batchKind}): haz clic en un extremo de origen y luego en su destino; repite por cada par.`
+      : flashMode
+        ? `Linterna: haz clic en un puerto de OLT, un hilo o un splitter para iluminar el recorrido ${direction === 'down' ? 'hacia los clientes' : 'hacia el nodo'}.`
+        : pending
+          ? 'Ahora haz clic en el extremo de destino libre (o en el mismo para cancelar).'
+          : 'Clic en 2 extremos libres para conectar · Clic en una conexión (o doble clic / clic derecho / ✂ Desconectar) para quitarla · Arrastra bloques o fondo · Doble clic en cable abre el otro extremo.';
 
   return (
     <div className={`modal-backdrop ${fullscreen ? 'is-fullscreen' : ''}`} onClick={onClose}>
@@ -631,6 +720,24 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
           <button title="Agregar splitter óptico" onClick={() => setToolModal('splitter')}>⧉ Splitter</button>
           <button className={flashMode ? 'flash-on' : ''} title="Iluminar el recorrido de la luz" onClick={() => setToolModal('flashlight')}>🔦 Linterna</button>
           <button className={batchMode ? 'flash-on' : ''} title="Conectar varios pares de extremos en bloque" onClick={() => setToolModal('batch')}>⇉ Conexión múltiple</button>
+          <button
+            type="button"
+            id="diag-disconnect-mode"
+            className={disconnectMode ? 'danger-on' : ''}
+            title="Modo desconectar: clic en cualquier línea o extremo conectado para quitarla"
+            onClick={() => {
+              setErr(null);
+              setPending(null);
+              setSel(null);
+              setFlashMode(false);
+              setBatchMode(false);
+              setBatchA([]);
+              setBatchB([]);
+              setDisconnectMode(m => !m);
+            }}
+          >
+            ✂ Desconectar
+          </button>
           <button disabled={!undoStack.length || busy} title="Deshacer última conexión o desconexión (Ctrl+Z)" onClick={() => void undoLast()}>↩ Deshacer</button>
           <button id="diag-reset-layout" disabled={busy} title="Restablecer posición automática de cables, splitters y equipos" onClick={() => void resetLayout()}>↺ Ordenar</button>
           <button className="danger" disabled={!sel || busy} title="Eliminar el elemento o conexión seleccionada (Supr)" onClick={() => void deleteSelected()}>🗑 Eliminar</button>
@@ -664,6 +771,49 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
             <button onClick={() => { setBatchA([]); setBatchB([]); setBatchMode(false); }}>Cancelar</button>
           </div>
         )}
+
+        {disconnectMode && (
+          <div className="disconnect-bar">
+            <b>✂ Modo desconectar activo</b>
+            <span>Haz clic en cualquier conexión o punto conectado para quitarla al instante.</span>
+            <button type="button" onClick={() => setDisconnectMode(false)}>Listo (Esc)</button>
+          </div>
+        )}
+
+        {sel && !disconnectMode && (() => {
+          if (sel.type === 'conn') {
+            const conn = d?.connections.find(c => c.id === sel.id);
+            if (!conn) return null;
+            return (
+              <div className="sel-action-bar" id="diag-sel-bar">
+                <span>
+                  <b>Conexión seleccionada ({conn.kind === 'conector' ? 'Conector' : 'Fusión'}):</b>{' '}
+                  {formatEndLabel(conn.a_kind, conn.a_id, conn.a_port)} ↔ {formatEndLabel(conn.b_kind, conn.b_id, conn.b_port)}
+                </span>
+                <div className="sel-action-btns">
+                  <button type="button" id="diag-sel-delete" className="danger" disabled={busy} onClick={() => void deleteSelected()}>
+                    ✂ Desconectar (Supr)
+                  </button>
+                  <button type="button" onClick={() => setSel(null)}>Cancelar</button>
+                </div>
+              </div>
+            );
+          }
+          const splName = sel.type === 'spl' ? d?.splitters.find(s => s.id === sel.id)?.name : undefined;
+          const eqName = sel.type === 'eq' ? d?.equipment.find(e => e.id === sel.id)?.name : undefined;
+          const targetLabel = sel.type === 'spl' ? `Splitter ${splName ?? `#${sel.id}`}` : `Equipo ${eqName ?? `#${sel.id}`}`;
+          return (
+            <div className="sel-action-bar" id="diag-sel-bar">
+              <span><b>Seleccionado:</b> {targetLabel}</span>
+              <div className="sel-action-btns">
+                <button type="button" id="diag-sel-delete" className="danger" disabled={busy} onClick={() => void deleteSelected()}>
+                  🗑 Eliminar (Supr)
+                </button>
+                <button type="button" onClick={() => setSel(null)}>Cancelar</button>
+              </div>
+            </div>
+          );
+        })()}
 
         {toolModal === 'equipment' && (
           <div className="modal-backdrop" onClick={() => setToolModal(null)}>
@@ -742,7 +892,7 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
               </div>
               <footer>
                 <button type="button" onClick={() => setToolModal(null)}>Cancelar</button>
-                <button className="primary" onClick={() => { setPending(null); setBatchMode(false); setFlash(null); setFlashMode(true); setToolModal(null); }}>Activar</button>
+                <button className="primary" onClick={() => { setPending(null); setBatchMode(false); setDisconnectMode(false); setFlash(null); setFlashMode(true); setToolModal(null); }}>Activar</button>
                 {flashMode && <button onClick={() => { setFlashMode(false); setFlash(null); setToolModal(null); }}>Apagar</button>}
               </footer>
             </div>
@@ -766,7 +916,7 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
               </div>
               <footer>
                 <button type="button" onClick={() => setToolModal(null)}>Cancelar</button>
-                <button className="primary" onClick={() => { setPending(null); setFlash(null); setFlashMode(false); setBatchA([]); setBatchB([]); setBatchMode(true); setToolModal(null); }}>Iniciar selección</button>
+                <button className="primary" onClick={() => { setPending(null); setFlash(null); setFlashMode(false); setDisconnectMode(false); setBatchA([]); setBatchB([]); setBatchMode(true); setToolModal(null); }}>Iniciar selección</button>
               </footer>
             </div>
           </div>
@@ -804,7 +954,7 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
             <svg
               ref={svgRef}
               viewBox={`0 0 ${layout.width} ${layout.height}`}
-              className={`diagram ${flash ? 'flashing' : ''} ${drag?.moved ? 'unifilar-dragging' : ''}`}
+              className={`diagram ${flash ? 'flashing' : ''} ${drag?.moved ? 'unifilar-dragging' : ''} ${disconnectMode ? 'disconnect-mode' : ''}`}
               style={zoom !== 1 ? { width: Math.round(layout.width * zoom), minWidth: Math.round(layout.width * zoom) } : undefined}
               onMouseMove={onMove}
               onMouseUp={onUp}
@@ -891,28 +1041,6 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
                 </g>
               ))}
 
-              {/* Conexiones */}
-              {d.connections.map(c => {
-                const a = layout.points.get(endKey({ kind: c.a_kind, id: c.a_id, port: c.a_port }));
-                const b = layout.points.get(endKey({ kind: c.b_kind, id: c.b_id, port: c.b_port }));
-                if (!a || !b) return null;
-                const [p, q] = a.x <= b.x ? [a, b] : [b, a];
-                const mx = (p.x + q.x) / 2;
-                const path = `M${p.x},${p.y} C${mx},${p.y} ${mx},${q.y} ${q.x},${q.y}`;
-                const isSel = sel?.type === 'conn' && sel.id === c.id;
-                return (
-                  <g key={c.id} className="conn" onClick={ev => { ev.stopPropagation(); setSel({ type: 'conn', id: c.id }); }}>
-                    <title>Clic para seleccionar · Supr o Eliminar para desconectar</title>
-                    <path d={path} className="conn-hit" />
-                    {litConns.has(c.id) && <path d={path} className="glow" />}
-                    <path d={path} stroke={isSel ? '#f97316' : '#111'} strokeWidth={isSel ? 6 : 5} fill="none"
-                      strokeDasharray={c.kind === 'conector' ? '7 3' : undefined} />
-                    <path d={path} stroke={connColor(c).hex} strokeWidth={3} fill="none" />
-                    {connColor(c).stripe && <path d={path} stroke={connColor(c).stripe!} strokeWidth={1.2} strokeDasharray="6 5" fill="none" />}
-                  </g>
-                );
-              })}
-
               {/* Splitters */}
               {layout.spl.map(s => (
                 <g key={s.id} className={`splitter ${s.allows_client ? '' : 'network'} ${sel?.type === 'spl' && sel.id === s.id ? 'selected' : ''}`}>
@@ -937,6 +1065,57 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
                 </g>
               ))}
 
+              {/* Conexiones (encima de bloques y splitters para facilitar su selección) */}
+              {d.connections.map(c => {
+                const a = layout.points.get(endKey({ kind: c.a_kind, id: c.a_id, port: c.a_port }));
+                const b = layout.points.get(endKey({ kind: c.b_kind, id: c.b_id, port: c.b_port }));
+                if (!a || !b) return null;
+                const [p, q] = a.x <= b.x ? [a, b] : [b, a];
+                const mx = (p.x + q.x) / 2;
+                const path = `M${p.x},${p.y} C${mx},${p.y} ${mx},${q.y} ${q.x},${q.y}`;
+                const isSel = sel?.type === 'conn' && sel.id === c.id;
+                return (
+                  <g
+                    key={c.id}
+                    className={`conn ${isSel ? 'selected' : ''}`}
+                    onMouseDown={ev => ev.stopPropagation()}
+                    onClick={ev => {
+                      ev.stopPropagation();
+                      if (disconnectMode) {
+                        void disconnectConnection(c.id);
+                      } else {
+                        setPending(null);
+                        setErr(null);
+                        setSel({ type: 'conn', id: c.id });
+                      }
+                    }}
+                    onDoubleClick={ev => {
+                      ev.stopPropagation();
+                      ev.preventDefault();
+                      void disconnectConnection(c.id);
+                    }}
+                    onContextMenu={ev => {
+                      ev.stopPropagation();
+                      ev.preventDefault();
+                      void disconnectConnection(c.id);
+                    }}
+                  >
+                    <title>
+                      {disconnectMode
+                        ? 'Clic para desconectar esta línea'
+                        : 'Clic para seleccionar · Doble clic, clic derecho o × para desconectar'}
+                    </title>
+                    <path d={path} className="conn-hit" />
+                    <path d={path} className="conn-halo" />
+                    {litConns.has(c.id) && <path d={path} className="glow" />}
+                    <path d={path} stroke={isSel ? '#dc2626' : '#111'} strokeWidth={isSel ? 7 : 5} fill="none"
+                      strokeDasharray={c.kind === 'conector' ? '7 3' : undefined} />
+                    <path d={path} stroke={connColor(c).hex} strokeWidth={3} fill="none" />
+                    {connColor(c).stripe && <path d={path} stroke={connColor(c).stripe!} strokeWidth={1.2} strokeDasharray="6 5" fill="none" />}
+                  </g>
+                );
+              })}
+
               {/* Extremos clicables (encima de todo) */}
               {d.cables.flatMap(c => c.fibers.map(f => renderEnd({ kind: 'fiber', id: f.id, port: 0 }, `${c.name} F${f.number} (${fiberTia(f.number, c.fibers_per_tube ?? 12).label})`)))}
               {d.splitters.flatMap(s => [
@@ -951,6 +1130,30 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
                   e.kind === 'ODF' ? renderEnd({ kind: 'equipment', id: e.id, port: 1001 + i }, `${e.name} B${i + 1}`) : null,
                 ]).flat();
               })}
+
+              {/* Botón flotante × para desconectar la conexión seleccionada en 1 clic */}
+              {sel?.type === 'conn' && (() => {
+                const conn = d.connections.find(c => c.id === sel.id);
+                if (!conn) return null;
+                const a = layout.points.get(endKey({ kind: conn.a_kind, id: conn.a_id, port: conn.a_port }));
+                const b = layout.points.get(endKey({ kind: conn.b_kind, id: conn.b_id, port: conn.b_port }));
+                if (!a || !b) return null;
+                const cx = (a.x + b.x) / 2;
+                const cy = (a.y + b.y) / 2;
+                return (
+                  <g
+                    className="conn-del-btn"
+                    data-disconnect-conn={conn.id}
+                    transform={`translate(${cx}, ${cy})`}
+                    onMouseDown={ev => ev.stopPropagation()}
+                    onClick={ev => { ev.stopPropagation(); void disconnectConnection(conn.id); }}
+                  >
+                    <title>Desconectar esta conexión</title>
+                    <circle r={11} className="conn-del-bg" />
+                    <path d="M-4,-4 L4,4 M4,-4 L-4,4" className="conn-del-x" />
+                  </g>
+                );
+              })()}
             </svg>
           </div>
         )}

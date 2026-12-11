@@ -1319,7 +1319,24 @@ code { font-family: var(--mono); font-size: 11.5px; background: var(--bg); paddi
 .tool-group:last-child { border-right: 0; }
 .tg-label { color: #94a3b8; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }
 button.flash-on { background: #facc15; border-color: #eab308; color: #422006; }
+button.danger-on { background: #dc2626; border-color: #b91c1c; color: #ffffff; font-weight: 600; }
 .batch-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 6px 14px; background: #0f172a; border-bottom: 1px solid #334155; font-size: 13px; color: #f8fafc; }
+.disconnect-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 6px 14px; background: #7f1d1d; border-bottom: 1px solid #991b1b;
+  font-size: 13px; color: #fef2f2;
+}
+.disconnect-bar button {
+  margin-left: auto; background: #ffffff; color: #7f1d1d; border-color: #fecaca; font-weight: 600;
+}
+.sel-action-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 6px 14px; background: #fffbeb; border-bottom: 1px solid #fcd34d;
+  font-size: 13px; color: #78350f;
+}
+.sel-action-bar .sel-action-btns {
+  margin-left: auto; display: inline-flex; align-items: center; gap: 6px;
+}
 
 .hint { margin: 0; padding: 6px 14px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--border); }
 .unifilar-hint-bar {
@@ -1349,10 +1366,19 @@ button.flash-on { background: #facc15; border-color: #eab308; color: #422006; }
 .end.lit { fill: #22c55e; stroke: #14532d; }
 .end.flash { stroke: #eab308; stroke-width: 3; }
 .end:hover { stroke: #f97316; stroke-width: 3; }
+.diagram.disconnect-mode .end.connected { cursor: not-allowed; stroke: #dc2626; }
 .conn { cursor: pointer; }
-.conn-hit { stroke: transparent; stroke-width: 12; fill: none; }
+.conn-hit { stroke: transparent; stroke-width: 18; fill: none; pointer-events: stroke; }
+.conn-halo { stroke: transparent; stroke-width: 12; fill: none; stroke-linecap: round; transition: stroke 120ms ease; pointer-events: none; }
+.conn:hover .conn-halo { stroke: rgba(249, 115, 22, 0.35); }
+.conn.selected .conn-halo { stroke: rgba(220, 38, 38, 0.38); stroke-width: 14; }
+.diagram.disconnect-mode .conn:hover .conn-halo { stroke: rgba(220, 38, 38, 0.5); }
 .glow { stroke: #fde047; stroke-width: 12; fill: none; opacity: 0.8; stroke-linecap: round; }
-.diagram.flashing .conn path:not(.glow):not(.conn-hit) { opacity: 0.55; }
+.diagram.flashing .conn path:not(.glow):not(.conn-hit):not(.conn-halo) { opacity: 0.55; }
+.conn-del-btn { cursor: pointer; }
+.conn-del-bg { fill: #dc2626; stroke: #ffffff; stroke-width: 2; filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.4)); transition: transform 100ms ease, fill 100ms ease; }
+.conn-del-btn:hover .conn-del-bg { fill: #b91c1c; transform: scale(1.12); }
+.conn-del-x { stroke: #ffffff; stroke-width: 2.2; stroke-linecap: round; pointer-events: none; }
 .splitter polygon { fill: #fff; stroke: #0f172a; stroke-width: 1.5; cursor: move; }
 .splitter.network polygon { fill: #cbd5e1; }
 .splitter.selected polygon { stroke: #f97316; stroke-width: 3; }
