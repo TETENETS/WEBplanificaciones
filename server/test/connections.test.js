@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { coherenceError } from '../src/routes/diagram.js';
-import { planEndpointPatch } from '../src/routes/cables.js';
+import { planEndpointPatch, planFiberCountResize } from '../src/routes/cables.js';
 
 test('coherenceError: reglas de conexión', () => {
   assert.equal(
@@ -72,4 +72,39 @@ test('planEndpointPatch: rechaza asignar mismo elemento en origen y destino', ()
     elementCoords: new Map([[1, { lng: -64.709, lat: 10.138 }]]),
   });
   assert.match(res.error || '', /mismo elemento/i);
+});
+
+test('planFiberCountResize: ampliar 12 -> 24 genera hilos 13..24 en tubo 2 con colores TIA-598', () => {
+  const res = planFiberCountResize({ currentCount: 12, nextCount: 24, fibersPerTube: 12 });
+  assert.equal(res.error, null);
+  assert.equal(res.action, 'grow');
+  assert.equal(res.removeAbove, null);
+  assert.equal(res.toAdd.length, 12);
+  assert.equal(res.toAdd[0].number, 13);
+  assert.equal(res.toAdd[0].tube, 2);
+  assert.equal(res.toAdd[0].color, '#1f3f99'); // Azul
+  assert.equal(res.toAdd[11].number, 24);
+  assert.equal(res.toAdd[11].tube, 2);
+});
+
+test('planFiberCountResize: reducir 24 -> 12 retorna shrink desde hilo 12', () => {
+  const res = planFiberCountResize({ currentCount: 24, nextCount: 12, fibersPerTube: 12 });
+  assert.equal(res.error, null);
+  assert.equal(res.action, 'shrink');
+  assert.equal(res.removeAbove, 12);
+  assert.deepEqual(res.toAdd, []);
+});
+
+test('planFiberCountResize: misma cantidad retorna none', () => {
+  const res = planFiberCountResize({ currentCount: 12, nextCount: 12 });
+  assert.equal(res.error, null);
+  assert.equal(res.action, 'none');
+  assert.deepEqual(res.toAdd, []);
+  assert.equal(res.removeAbove, null);
+});
+
+test('planFiberCountResize: rechaza cantidades inválidas (0, 289, decimal)', () => {
+  assert.match(planFiberCountResize({ currentCount: 12, nextCount: 0 }).error || '', /inválida/i);
+  assert.match(planFiberCountResize({ currentCount: 12, nextCount: 289 }).error || '', /inválida/i);
+  assert.match(planFiberCountResize({ currentCount: 12, nextCount: 12.5 }).error || '', /inválida/i);
 });

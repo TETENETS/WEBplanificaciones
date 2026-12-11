@@ -359,6 +359,7 @@ export default function App() {
   const [draggingMid, setDraggingMid] = useState<{ afterIdx: number; pos: [number, number] } | null>(null);
   const [editSnapPoles, setEditSnapPoles] = useState(true);
   const [editCableName, setEditCableName] = useState('');
+  const [editCableFiberCount, setEditCableFiberCount] = useState(12);
   const [editCableSlack, setEditCableSlack] = useState(0);
   const [attachTarget, setAttachTarget] = useState<NetElement | null>(null);
   const [diagramRefreshKey, setDiagramRefreshKey] = useState(0);
@@ -771,6 +772,7 @@ export default function App() {
     setDraggingVertex(null);
     setDraggingMid(null);
     setEditCableName(c.name);
+    setEditCableFiberCount(Number(c.fiber_count) || 12);
     setEditCableSlack(Number(c.slack_m ?? 0));
     setEditCableFromId(c.from_element_id ?? null);
     setEditCableToId(c.to_element_id ?? null);
@@ -1009,6 +1011,7 @@ export default function App() {
       await api.updateCable(editCable.id, {
         coordinates: editCable.coordinates,
         name: trimmedName && trimmedName !== editCable.name ? trimmedName : undefined,
+        fiber_count: editCableFiberCount !== editCable.fiber_count ? editCableFiberCount : undefined,
         slack_m: Math.max(0, Number(editCableSlack) || 0),
         from_element_id: editCableFromId,
         to_element_id: editCableToId,
@@ -2504,11 +2507,23 @@ export default function App() {
                       const sortedTo = endPt
                         ? boxes.slice().sort((a, b) => distM(a, { lat: endPt[1], lng: endPt[0] }) - distM(b, { lat: endPt[1], lng: endPt[0] }))
                         : boxes;
+                      const fiberOptions = Array.from(
+                        new Set([1, 2, 4, 6, 8, 12, 24, 36, 48, 72, 96, 144, 288, editCable.fiber_count]),
+                      ).sort((a, b) => a - b);
                       return (
                         <div className="budget">
                           <div className="budget-grid">
-                            <label>Nombre
+                            <label className="wide">Nombre
                               <input value={editCableName} onChange={e => setEditCableName(e.target.value)} />
+                            </label>
+                            <label>Cantidad de hilos
+                              <select
+                                id="edit-cable-fibers"
+                                value={editCableFiberCount}
+                                onChange={e => setEditCableFiberCount(Number(e.target.value))}
+                              >
+                                {fiberOptions.map(n => <option key={n} value={n}>{n} FO</option>)}
+                              </select>
                             </label>
                             <label>Reserva (m)
                               <input
@@ -2520,6 +2535,12 @@ export default function App() {
                               />
                             </label>
                           </div>
+
+                          {editCableFiberCount < editCable.fiber_count && (
+                            <div className="ambiguous-box">
+                              Al reducir de {editCable.fiber_count} a {editCableFiberCount} hilos se eliminarán los hilos {editCableFiberCount + 1}–{editCable.fiber_count} y sus conexiones.
+                            </div>
+                          )}
 
                           <div className="edit-endpoints-box">
                             <div className="endpoint-pick-row">
@@ -2556,7 +2577,7 @@ export default function App() {
                                 <select
                                   id="edit-cable-to"
                                   value={editCableToId ?? ''}
-                                  onChange={e => assignEditCableEnd('to', e.target.value ? Number(e.target.value) : null)}
+                                  onChange={e => assignEditCableEnd('to', e.target.value ? Number(e.target.value.trim()) : null)}
                                 >
                                   <option value="">— Punta suelta (sin caja) —</option>
                                   {sortedTo.map(box => {
@@ -2620,7 +2641,7 @@ export default function App() {
                             Ajustar vértices a postes (≤ 12 m)
                           </label>
                           <div className="result ok">
-                            <b>{editCableName || editCable.name}</b> · {liveEditCoords.length} vértices · <b>{Math.round(polylineLengthM(liveEditCoords))} m</b>
+                            <b>{editCableName || editCable.name}</b> · <b>{editCableFiberCount} FO</b> · {liveEditCoords.length} vértices · <b>{Math.round(polylineLengthM(liveEditCoords))} m</b>
                             {editCableSlack > 0 && ` (+${editCableSlack} m res.)`}
                           </div>
                           <div className="row">

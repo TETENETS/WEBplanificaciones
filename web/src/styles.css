@@ -1385,6 +1385,24 @@ button.danger-on { background: #dc2626; border-color: #b91c1c; color: #ffffff; f
 .splitter.network polygon { fill: #cbd5e1; }
 .splitter.selected polygon { stroke: #f97316; stroke-width: 3; }
 .spl-label { font-size: 11px; font-weight: 600; }
+.spl-power { pointer-events: none; user-select: none; }
+.spl-power-sub { font-size: 8px; font-weight: 600; fill: #64748b; text-transform: uppercase; letter-spacing: 0.04em; }
+.spl-power-val { font-size: 11px; font-weight: 800; font-family: var(--mono); }
+.spl-power-val.compact { font-size: 9.5px; }
+.spl-power-val.ok { fill: #15803d; }
+.spl-power-val.warn { fill: #b45309; }
+.spl-power-val.bad { fill: #b91c1c; }
+.spl-power-val.idle { fill: #64748b; font-weight: 700; }
+.spl-power-unit { font-size: 8px; font-weight: 700; }
+.spl-power-unit.ok { fill: #15803d; }
+.spl-power-unit.warn { fill: #b45309; }
+.spl-power-unit.bad { fill: #b91c1c; }
+.spl-power-unit.idle { fill: #64748b; }
+.spl-power-loss { font-size: 8px; font-weight: 600; fill: #475569; font-family: var(--mono); }
+.splitter.network .spl-power-sub,
+.splitter.network .spl-power-loss,
+.splitter.network .spl-power-val.idle,
+.splitter.network .spl-power-unit.idle { fill: #334155; }
 .port-label { font-size: 9px; fill: var(--muted); }
 .equipment rect { fill: #f1f5f9; stroke: #0f172a; stroke-width: 1.5; cursor: move; }
 .equipment.eq-OLT rect { fill: #ede9fe; }

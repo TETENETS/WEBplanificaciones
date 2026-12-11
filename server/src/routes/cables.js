@@ -56,6 +56,26 @@ export function planEndpointPatch({ current, body = {}, elementCoords = new Map(
   };
 }
 
+export function planFiberCountResize({ currentCount, nextCount, fibersPerTube = 12 }) {
+  const cur = Number(currentCount);
+  const next = Number(nextCount);
+  if (!Number.isInteger(next) || next < 1 || next > 288) {
+    return { error: 'Cantidad de hilos inválida (1 a 288)' };
+  }
+  if (next === cur) {
+    return { error: null, action: 'none', toAdd: [], removeAbove: null };
+  }
+  if (next > cur) {
+    const perTube = Number.isInteger(Number(fibersPerTube)) && Number(fibersPerTube) > 0 ? Number(fibersPerTube) : 12;
+    const toAdd = [];
+    for (let n = cur + 1; n <= next; n++) {
+      toAdd.push({ number: n, ...fiberColor(n, perTube) });
+    }
+    return { error: null, action: 'grow', toAdd, removeAbove: null };
+  }
+  return { error: null, action: 'shrink', toAdd: [], removeAbove: next };
+}
+
 export default async function cablesRoutes(app) {
   app.get('/cables', async (req) => {
     const { rows } = await query(`SELECT ${COLS} FROM cables WHERE project_id = $1 ORDER BY id`, [req.projectId]);
@@ -151,6 +171,7 @@ export default async function cablesRoutes(app) {
         type: 'object',
         properties: {
           name: { type: 'string', minLength: 1 },
+          fiber_count: { type: 'integer', minimum: 1, maximum: 288 },
           status: { type: 'string' },
           attenuation_db_km: { type: 'number' },
           slack_m: { type: 'number', minimum: 0 },
@@ -166,7 +187,7 @@ export default async function cablesRoutes(app) {
     const b = req.body || {};
     const outcome = await tx(async (db) => {
       const curQ = await db.query(
-        `SELECT id, from_element_id, to_element_id, ST_AsGeoJSON(geom)::json AS geometry
+        `SELECT id, fiber_count, fibers_per_tube, from_element_id, to_element_id, ST_AsGeoJSON(geom)::json AS geometry
            FROM cables WHERE id = $1 AND project_id = $2`,
         [req.params.id, req.projectId],
       );
@@ -197,6 +218,16 @@ export default async function cablesRoutes(app) {
       });
       if (plan.error) return { status: 400, body: { error: plan.error } };
 
+      let fiberPlan = null;
+      if (b.fiber_count !== undefined) {
+        fiberPlan = planFiberCountResize({
+          currentCount: cur.fiber_count,
+          nextCount: b.fiber_count,
+          fibersPerTube: cur.fibers_per_tube || 12,
+        });
+        if (fiberPlan.error) return { status: 400, body: { error: fiberPlan.error } };
+      }
+
       if (plan.removedElementIds.length) {
         await db.query(
           `DELETE FROM connections
@@ -219,9 +250,36 @@ export default async function cablesRoutes(app) {
         );
       }
 
+      if (fiberPlan?.action === 'grow' && fiberPlan.toAdd.length) {
+        const values = [];
+        const fArgs = [];
+        for (const f of fiberPlan.toAdd) {
+          const o = fArgs.length;
+          fArgs.push(req.params.id, f.number, f.tube, f.color, f.tube_color);
+          values.push(`($${o + 1}, $${o + 2}, $${o + 3}, $${o + 4}, $${o + 5})`);
+        }
+        await db.query(
+          `INSERT INTO fibers (cable_id, number, tube, color, tube_color)
+           VALUES ${values.join(',')} ON CONFLICT (cable_id, number) DO NOTHING`,
+          fArgs,
+        );
+      } else if (fiberPlan?.action === 'shrink') {
+        await db.query(
+          `DELETE FROM connections
+            WHERE (a_kind = 'fiber' AND a_id IN (SELECT id FROM fibers WHERE cable_id = $1 AND number > $2))
+               OR (b_kind = 'fiber' AND b_id IN (SELECT id FROM fibers WHERE cable_id = $1 AND number > $2))`,
+          [req.params.id, fiberPlan.removeAbove],
+        );
+        await db.query(
+          `DELETE FROM fibers WHERE cable_id = $1 AND number > $2`,
+          [req.params.id, fiberPlan.removeAbove],
+        );
+      }
+
       const sets = [];
       const args = [];
       if (b.name !== undefined) { args.push(b.name); sets.push(`name = $${args.length}`); }
+      if (b.fiber_count !== undefined) { args.push(b.fiber_count); sets.push(`fiber_count = $${args.length}`); }
       if (b.status !== undefined) { args.push(b.status); sets.push(`status = $${args.length}`); }
       if (b.attenuation_db_km !== undefined) { args.push(b.attenuation_db_km); sets.push(`attenuation_db_km = $${args.length}`); }
       if (b.slack_m !== undefined) { args.push(b.slack_m); sets.push(`slack_m = $${args.length}`); }

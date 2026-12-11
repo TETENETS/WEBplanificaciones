@@ -348,7 +348,7 @@ export const api = {
   createCable: (c: { name: string; fiber_count: number; from_element_id: number; to_element_id?: number | null; coordinates: [number, number][]; status?: string; properties?: Record<string, unknown> }) =>
     req<Cable>('POST', '/cables', c),
   deleteCable: (id: number) => req<void>('DELETE', `/cables/${id}`),
-  updateCable: (id: number, p: Partial<{ name: string; status: string; attenuation_db_km: number; slack_m: number; from_element_id: number | null; to_element_id: number | null; snap_endpoints: boolean; properties: Record<string, unknown>; coordinates: [number, number][] }>) =>
+  updateCable: (id: number, p: Partial<{ name: string; fiber_count: number; status: string; attenuation_db_km: number; slack_m: number; from_element_id: number | null; to_element_id: number | null; snap_endpoints: boolean; properties: Record<string, unknown>; coordinates: [number, number][] }>) =>
     req<Cable>('PATCH', `/cables/${id}`, p),
   pointsToPoles: (id: number) => req<{ created: number }>('POST', `/cables/${id}/points-to-poles`),
   autoRoute: (from_element_id: number, to_element_id: number, max_span_m: number) =>

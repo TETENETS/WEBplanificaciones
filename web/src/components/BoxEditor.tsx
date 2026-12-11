@@ -30,9 +30,38 @@ const ROW = 18;
 const CABLE_W = 190;
 const CABLE_HEAD = 40;
 const SPL_ROW = 16;
-const SPL_W = 60;
+const SPL_W = 96;
 const EQ_W = 130;
 const RX_H = 40;
+
+const SPLITTER_LOSS_DB: Record<number, number> = {
+  2: 3.7, 4: 7.3, 8: 10.5, 16: 13.7, 32: 17.1, 64: 20.5,
+};
+
+function getSplitterPower(
+  s: Splitter,
+  signal: Record<string, number | null> | undefined,
+  flash: FlashlightResult | null,
+) {
+  const inKey = `spl_in:${s.id}`;
+  const rawIn = signal?.[inKey] ?? flash?.ends?.[inKey] ?? null;
+  const inDbm = typeof rawIn === 'number' && Number.isFinite(rawIn) ? rawIn : null;
+  const lossDb = SPLITTER_LOSS_DB[s.ratio] ?? null;
+
+  let outDbm: number | null = null;
+  for (let p = 1; p <= s.ratio; p++) {
+    const outKey = `spl_out:${s.id}:${p}`;
+    const v = signal?.[outKey] ?? flash?.ends?.[outKey] ?? null;
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      outDbm = v;
+      break;
+    }
+  }
+  if (outDbm == null && inDbm != null && lossDb != null) {
+    outDbm = Math.round((inDbm - lossDb) * 100) / 100;
+  }
+  return { inDbm, outDbm, lossDb };
+}
 
 type End = { kind: EndKind; id: number; port: number };
 const endKey = (e: End) => `${e.kind}:${e.id}:${e.port}`;
@@ -1035,28 +1064,85 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
               ))}
 
               {/* Splitters */}
-              {layout.spl.map(s => (
-                <g key={s.id} className={`splitter ${s.allows_client ? '' : 'network'} ${sel?.type === 'spl' && sel.id === s.id ? 'selected' : ''}`}>
-                  <polygon
-                    points={`${s.x},${s.y + s.h / 2} ${s.x + SPL_W},${s.y} ${s.x + SPL_W},${s.y + s.h}`}
-                    onMouseDown={ev => startDrag(ev, { type: 'spl', id: s.id }, s.x, s.y)}
-                    onClick={ev => { ev.stopPropagation(); if (Date.now() < suppressClickRef.current) return; setSel({ type: 'spl', id: s.id }); }}
-                  />
-                  <text x={s.x + SPL_W / 2} y={s.y - 6} textAnchor="middle" className="spl-label">{s.name} (N{s.level})</text>
-                  {Array.from({ length: s.ratio }, (_, i) => {
-                    const py = s.y + 6 + i * SPL_ROW + SPL_ROW / 2;
-                    const c = tiaColor(i + 1);
-                    return (
-                      <g key={i}>
-                        <line x1={s.x + SPL_W} y1={py} x2={s.x + SPL_W + 10} y2={py} stroke="#0006" strokeWidth={4.5} />
-                        <line x1={s.x + SPL_W} y1={py} x2={s.x + SPL_W + 10} y2={py} stroke={c.hex} strokeWidth={3} />
-                        <Swatch x={s.x + SPL_W + 10} y={py - 4} w={8} h={8} c={c} />
-                        <text x={s.x + SPL_W + 22} y={py + 3} className="port-label">{i + 1}</text>
-                      </g>
-                    );
-                  })}
-                </g>
-              ))}
+              {layout.spl.map(s => {
+                const { inDbm, outDbm, lossDb } = getSplitterPower(s, d.signal, flash);
+                const cy = s.y + s.h / 2;
+                const tx = s.x + (s.ratio <= 4 ? SPL_W * 0.68 : SPL_W * 0.63);
+                const tone = outDbm == null ? 'idle' : outDbm >= -25 ? 'ok' : outDbm >= -28 ? 'warn' : 'bad';
+                return (
+                  <g key={s.id} className={`splitter ${s.allows_client ? '' : 'network'} ${sel?.type === 'spl' && sel.id === s.id ? 'selected' : ''}`}>
+                    <polygon
+                      points={`${s.x},${cy} ${s.x + SPL_W},${s.y} ${s.x + SPL_W},${s.y + s.h}`}
+                      onMouseDown={ev => startDrag(ev, { type: 'spl', id: s.id }, s.x, s.y)}
+                      onClick={ev => { ev.stopPropagation(); if (Date.now() < suppressClickRef.current) return; setSel({ type: 'spl', id: s.id }); }}
+                    >
+                      <title>
+                        {`${s.name} (1:${s.ratio}${lossDb != null ? `, −${lossDb} dB` : ''}) · ${
+                          outDbm != null
+                            ? `Salida esperada: ${outDbm} dBm${inDbm != null ? ` (entrada: ${inDbm} dBm)` : ''}`
+                            : 'Sin señal en entrada'
+                        }`}
+                      </title>
+                    </polygon>
+                    <g className="spl-power" pointerEvents="none" data-splitter-power={s.id}>
+                      {outDbm != null ? (
+                        <>
+                          {s.ratio >= 8 && (
+                            <text x={tx} y={cy - 11} textAnchor="middle" className="spl-power-sub">Salida</text>
+                          )}
+                          <text
+                            x={tx}
+                            y={s.ratio <= 4 ? cy - 1 : cy + 3}
+                            textAnchor="middle"
+                            className={`spl-power-val ${tone}${s.ratio <= 4 ? ' compact' : ''}`}
+                          >
+                            {Number(outDbm.toFixed(2))}
+                          </text>
+                          <text
+                            x={tx}
+                            y={s.ratio <= 4 ? cy + 10 : cy + 14}
+                            textAnchor="middle"
+                            className={`spl-power-unit ${tone}`}
+                          >
+                            dBm
+                          </text>
+                          {s.ratio >= 8 && lossDb != null && (
+                            <text x={tx} y={cy + 25} textAnchor="middle" className="spl-power-loss">−{lossDb} dB</text>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          <text
+                            x={tx}
+                            y={cy - 1}
+                            textAnchor="middle"
+                            className={`spl-power-val idle${s.ratio <= 4 ? ' compact' : ''}`}
+                          >
+                            —
+                          </text>
+                          <text x={tx} y={cy + 10} textAnchor="middle" className="spl-power-unit idle">dBm</text>
+                          {s.ratio >= 8 && lossDb != null && (
+                            <text x={tx} y={cy + 21} textAnchor="middle" className="spl-power-loss">−{lossDb} dB</text>
+                          )}
+                        </>
+                      )}
+                    </g>
+                    <text x={s.x + SPL_W / 2} y={s.y - 6} textAnchor="middle" className="spl-label">{s.name} (N{s.level})</text>
+                    {Array.from({ length: s.ratio }, (_, i) => {
+                      const py = s.y + 6 + i * SPL_ROW + SPL_ROW / 2;
+                      const c = tiaColor(i + 1);
+                      return (
+                        <g key={i}>
+                          <line x1={s.x + SPL_W} y1={py} x2={s.x + SPL_W + 10} y2={py} stroke="#0006" strokeWidth={4.5} />
+                          <line x1={s.x + SPL_W} y1={py} x2={s.x + SPL_W + 10} y2={py} stroke={c.hex} strokeWidth={3} />
+                          <Swatch x={s.x + SPL_W + 10} y={py - 4} w={8} h={8} c={c} />
+                          <text x={s.x + SPL_W + 22} y={py + 3} className="port-label">{i + 1}</text>
+                        </g>
+                      );
+                    })}
+                  </g>
+                );
+              })}
 
               {/* Conexiones (encima de bloques y splitters para facilitar su selección) */}
               {d.connections.map(c => {
