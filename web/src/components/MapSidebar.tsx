@@ -238,6 +238,14 @@ export default function MapSidebar({
                       >
                         <span className="sidebar-row-top">
                           <span className="sidebar-row-name">{c.name}</span>
+                          {(c.from_element_id == null || c.to_element_id == null) && (
+                            <span
+                              className="sidebar-warn-tag"
+                              title="Este cable tiene al menos una punta sin asociar a una caja"
+                            >
+                              suelta
+                            </span>
+                          )}
                           <span className="sidebar-fo-badge">{c.fiber_count} FO</span>
                         </span>
                         <span className="sidebar-row-sub">
@@ -311,6 +319,11 @@ export default function MapSidebar({
                           >
                             <span className="sidebar-row-top">
                               <span className="sidebar-row-name">{el.name}</span>
+                              {el.properties?.poste && (
+                                <span className="sidebar-pole-tag" title={`En poste ${el.properties.poste}`}>
+                                  {el.properties.poste}
+                                </span>
+                              )}
                               {!imp && <span className="sidebar-plan-tag">plan.</span>}
                             </span>
                           </button>

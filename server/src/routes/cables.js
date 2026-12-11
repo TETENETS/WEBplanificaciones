@@ -6,6 +6,56 @@ const COLS = `id, name, fiber_count, fibers_per_tube, from_element_id, to_elemen
   ROUND(ST_Length(geom::geography)::numeric, 2)::float8 AS length_m,
   ST_AsGeoJSON(geom)::json AS geometry`;
 
+export function planEndpointPatch({ current, body = {}, elementCoords = new Map() }) {
+  const hasFrom = body.from_element_id !== undefined;
+  const hasTo = body.to_element_id !== undefined;
+  const nextFrom = hasFrom ? body.from_element_id : (current.from_element_id ?? null);
+  const nextTo = hasTo ? body.to_element_id : (current.to_element_id ?? null);
+
+  if (nextFrom != null && nextTo != null && nextFrom === nextTo) {
+    return { error: 'El origen y el destino del cable no pueden ser el mismo elemento' };
+  }
+
+  const removedElementIds = [...new Set(
+    [current.from_element_id, current.to_element_id].filter(
+      (id) => id != null && id !== nextFrom && id !== nextTo,
+    ),
+  )];
+
+  const hasBodyCoords = Array.isArray(body.coordinates) && body.coordinates.length >= 2;
+  const nextCoordinates = hasBodyCoords
+    ? body.coordinates.map((pt) => [Number(pt[0]), Number(pt[1])])
+    : Array.isArray(current.coordinates)
+      ? current.coordinates.map((pt) => [Number(pt[0]), Number(pt[1])])
+      : null;
+
+  let snapped = false;
+  const shouldSnap = body.snap_endpoints === true
+    || (!hasBodyCoords && body.snap_endpoints !== false && (hasFrom || hasTo));
+
+  if (shouldSnap && Array.isArray(nextCoordinates) && nextCoordinates.length >= 2) {
+    if (hasFrom && nextFrom != null && elementCoords.has(nextFrom)) {
+      const c = elementCoords.get(nextFrom);
+      nextCoordinates[0] = [c.lng, c.lat];
+      snapped = true;
+    }
+    if (hasTo && nextTo != null && elementCoords.has(nextTo)) {
+      const c = elementCoords.get(nextTo);
+      nextCoordinates[nextCoordinates.length - 1] = [c.lng, c.lat];
+      snapped = true;
+    }
+  }
+
+  return {
+    error: null,
+    nextFrom,
+    nextTo,
+    removedElementIds,
+    nextCoordinates,
+    geomChanged: hasBodyCoords || snapped,
+  };
+}
+
 export default async function cablesRoutes(app) {
   app.get('/cables', async () => {
     const { rows } = await query(`SELECT ${COLS} FROM cables ORDER BY id`);
@@ -78,7 +128,7 @@ export default async function cablesRoutes(app) {
     return reply.code(201).send(cable);
   });
 
-  // Edición post-creación: actualiza nombre, atenuación, extremos, estado, datos o geometría.
+  // Edición post-creación: actualiza nombre, atenuación, extremos, estado, reserva, datos o geometría.
   app.patch('/cables/:id', {
     schema: {
       body: {
@@ -88,8 +138,9 @@ export default async function cablesRoutes(app) {
           status: { type: 'string' },
           attenuation_db_km: { type: 'number' },
           slack_m: { type: 'number', minimum: 0 },
-          from_element_id: { type: 'integer' },
-          to_element_id: { type: 'integer' },
+          from_element_id: { type: ['integer', 'null'] },
+          to_element_id: { type: ['integer', 'null'] },
+          snap_endpoints: { type: 'boolean' },
           properties: { type: 'object' },
           coordinates: { type: 'array', items: { type: 'array', items: { type: 'number' } } },
         },
@@ -97,24 +148,84 @@ export default async function cablesRoutes(app) {
     },
   }, async (req, reply) => {
     const b = req.body || {};
-    const sets = [];
-    const args = [];
-    if (b.name !== undefined) { args.push(b.name); sets.push(`name = $${args.length}`); }
-    if (b.status !== undefined) { args.push(b.status); sets.push(`status = $${args.length}`); }
-    if (b.attenuation_db_km !== undefined) { args.push(b.attenuation_db_km); sets.push(`attenuation_db_km = $${args.length}`); }
-    if (b.slack_m !== undefined) { args.push(b.slack_m); sets.push(`slack_m = $${args.length}`); }
-    if (b.from_element_id !== undefined) { args.push(b.from_element_id); sets.push(`from_element_id = $${args.length}`); }
-    if (b.to_element_id !== undefined) { args.push(b.to_element_id); sets.push(`to_element_id = $${args.length}`); }
-    if (b.properties !== undefined) { args.push(b.properties); sets.push(`properties = $${args.length}`); }
-    if (Array.isArray(b.coordinates) && b.coordinates.length >= 2) {
-      args.push(JSON.stringify({ type: 'LineString', coordinates: b.coordinates }));
-      sets.push(`geom = ST_SetSRID(ST_GeomFromGeoJSON($${args.length}), 4326)`);
-    }
-    if (!sets.length) return reply.code(400).send({ error: 'Sin campos para actualizar' });
-    args.push(req.params.id);
-    const { rows } = await query(`UPDATE cables SET ${sets.join(', ')} WHERE id = $${args.length} RETURNING ${COLS}`, args);
-    if (!rows[0]) return reply.code(404).send({ error: 'No encontrado' });
-    return rows[0];
+    const outcome = await tx(async (db) => {
+      const curQ = await db.query(
+        `SELECT id, from_element_id, to_element_id, ST_AsGeoJSON(geom)::json AS geometry
+           FROM cables WHERE id = $1`,
+        [req.params.id],
+      );
+      const cur = curQ.rows[0];
+      if (!cur) return { status: 404, body: { error: 'No encontrado' } };
+
+      const targetIds = [...new Set([b.from_element_id, b.to_element_id].filter((id) => id != null))];
+      const elementCoords = new Map();
+      if (targetIds.length) {
+        const elQ = await db.query(
+          `SELECT id, ST_X(geom)::float8 AS lng, ST_Y(geom)::float8 AS lat
+             FROM elements WHERE id = ANY($1::int[])`,
+          [targetIds],
+        );
+        for (const r of elQ.rows) elementCoords.set(r.id, { lng: r.lng, lat: r.lat });
+        const missing = targetIds.find((id) => !elementCoords.has(id));
+        if (missing !== undefined) return { status: 404, body: { error: `Elemento #${missing} no encontrado` } };
+      }
+
+      const plan = planEndpointPatch({
+        current: {
+          from_element_id: cur.from_element_id,
+          to_element_id: cur.to_element_id,
+          coordinates: cur.geometry?.coordinates || [],
+        },
+        body: b,
+        elementCoords,
+      });
+      if (plan.error) return { status: 400, body: { error: plan.error } };
+
+      if (plan.removedElementIds.length) {
+        await db.query(
+          `DELETE FROM connections
+            WHERE element_id = ANY($2::int[])
+              AND (
+                (a_kind = 'fiber' AND a_id IN (SELECT id FROM fibers WHERE cable_id = $1))
+                OR (b_kind = 'fiber' AND b_id IN (SELECT id FROM fibers WHERE cable_id = $1))
+              )`,
+          [req.params.id, plan.removedElementIds],
+        );
+        await db.query(
+          `UPDATE fibers f SET status = 'libre'
+            WHERE f.cable_id = $1
+              AND NOT EXISTS (
+                SELECT 1 FROM connections x
+                 WHERE (x.a_kind = 'fiber' AND x.a_id = f.id)
+                    OR (x.b_kind = 'fiber' AND x.b_id = f.id)
+              )`,
+          [req.params.id],
+        );
+      }
+
+      const sets = [];
+      const args = [];
+      if (b.name !== undefined) { args.push(b.name); sets.push(`name = $${args.length}`); }
+      if (b.status !== undefined) { args.push(b.status); sets.push(`status = $${args.length}`); }
+      if (b.attenuation_db_km !== undefined) { args.push(b.attenuation_db_km); sets.push(`attenuation_db_km = $${args.length}`); }
+      if (b.slack_m !== undefined) { args.push(b.slack_m); sets.push(`slack_m = $${args.length}`); }
+      if (b.from_element_id !== undefined) { args.push(plan.nextFrom); sets.push(`from_element_id = $${args.length}`); }
+      if (b.to_element_id !== undefined) { args.push(plan.nextTo); sets.push(`to_element_id = $${args.length}`); }
+      if (b.properties !== undefined) { args.push(b.properties); sets.push(`properties = $${args.length}`); }
+      if (plan.geomChanged && Array.isArray(plan.nextCoordinates) && plan.nextCoordinates.length >= 2) {
+        args.push(JSON.stringify({ type: 'LineString', coordinates: plan.nextCoordinates }));
+        sets.push(`geom = ST_SetSRID(ST_GeomFromGeoJSON($${args.length}), 4326)`);
+      }
+      if (!sets.length) return { status: 400, body: { error: 'Sin campos para actualizar' } };
+      args.push(req.params.id);
+      const { rows } = await db.query(
+        `UPDATE cables SET ${sets.join(', ')} WHERE id = $${args.length} RETURNING ${COLS}`,
+        args,
+      );
+      if (!rows[0]) return { status: 404, body: { error: 'No encontrado' } };
+      return { status: 200, body: rows[0] };
+    });
+    return reply.code(outcome.status).send(outcome.body);
   });
 
   // Convierte los vértices intermedios del cable en postes (elementos POSTE), sin alterar el trazado.

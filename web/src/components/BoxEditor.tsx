@@ -71,7 +71,7 @@ function readCablePos(elementId: number): Record<number, Point> {
   }
 }
 
-export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, onNavigateElement, backLabel, onGoBack, onToggleImplanted }: {
+export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, onNavigateElement, backLabel, onGoBack, onToggleImplanted, onOpenAttachCables, refreshKey }: {
   element: NetElement;
   onClose: () => void;
   onShowOnMap: (r: FlashlightResult) => void;
@@ -80,6 +80,8 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
   backLabel?: string | null;
   onGoBack?: () => void;
   onToggleImplanted?: () => void | Promise<void>;
+  onOpenAttachCables?: () => void;
+  refreshKey?: number;
 }) {
   const [d, setD] = useState<Diagram | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -148,6 +150,10 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
     setEqKind(element.type === 'CLIENTE' ? 'ONU' : 'OLT');
     load();
   }, [element.id, element.type, load]);
+
+  useEffect(() => {
+    if (refreshKey) void load();
+  }, [refreshKey, load]);
 
   const layout = useMemo(() => {
     if (!d) return null;
@@ -665,7 +671,7 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
 
   return (
     <div className={`modal-backdrop ${fullscreen ? 'is-fullscreen' : ''}`} onClick={onClose}>
-      <div className={`modal ${fullscreen ? 'is-fullscreen' : ''}`} onClick={e => e.stopPropagation()}>
+      <div className={`modal box-editor-modal ${fullscreen ? 'is-fullscreen' : ''}`} onClick={e => e.stopPropagation()}>
         <header>
           <div className="row" style={{ marginTop: 0, alignItems: 'center' }}>
             {backLabel && onGoBack && (
@@ -738,6 +744,16 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
           >
             ✂ Desconectar
           </button>
+          {onOpenAttachCables && (
+            <button
+              type="button"
+              id="diag-attach-cables"
+              title="Asociar o quitar puntas de cables en esta caja"
+              onClick={onOpenAttachCables}
+            >
+              🔌 Cables
+            </button>
+          )}
           <button disabled={!undoStack.length || busy} title="Deshacer última conexión o desconexión (Ctrl+Z)" onClick={() => void undoLast()}>↩ Deshacer</button>
           <button id="diag-reset-layout" disabled={busy} title="Restablecer posición automática de cables, splitters y equipos" onClick={() => void resetLayout()}>↺ Ordenar</button>
           <button className="danger" disabled={!sel || busy} title="Eliminar el elemento o conexión seleccionada (Supr)" onClick={() => void deleteSelected()}>🗑 Eliminar</button>
@@ -779,41 +795,6 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
             <button type="button" onClick={() => setDisconnectMode(false)}>Listo (Esc)</button>
           </div>
         )}
-
-        {sel && !disconnectMode && (() => {
-          if (sel.type === 'conn') {
-            const conn = d?.connections.find(c => c.id === sel.id);
-            if (!conn) return null;
-            return (
-              <div className="sel-action-bar" id="diag-sel-bar">
-                <span>
-                  <b>Conexión seleccionada ({conn.kind === 'conector' ? 'Conector' : 'Fusión'}):</b>{' '}
-                  {formatEndLabel(conn.a_kind, conn.a_id, conn.a_port)} ↔ {formatEndLabel(conn.b_kind, conn.b_id, conn.b_port)}
-                </span>
-                <div className="sel-action-btns">
-                  <button type="button" id="diag-sel-delete" className="danger" disabled={busy} onClick={() => void deleteSelected()}>
-                    ✂ Desconectar (Supr)
-                  </button>
-                  <button type="button" onClick={() => setSel(null)}>Cancelar</button>
-                </div>
-              </div>
-            );
-          }
-          const splName = sel.type === 'spl' ? d?.splitters.find(s => s.id === sel.id)?.name : undefined;
-          const eqName = sel.type === 'eq' ? d?.equipment.find(e => e.id === sel.id)?.name : undefined;
-          const targetLabel = sel.type === 'spl' ? `Splitter ${splName ?? `#${sel.id}`}` : `Equipo ${eqName ?? `#${sel.id}`}`;
-          return (
-            <div className="sel-action-bar" id="diag-sel-bar">
-              <span><b>Seleccionado:</b> {targetLabel}</span>
-              <div className="sel-action-btns">
-                <button type="button" id="diag-sel-delete" className="danger" disabled={busy} onClick={() => void deleteSelected()}>
-                  🗑 Eliminar (Supr)
-                </button>
-                <button type="button" onClick={() => setSel(null)}>Cancelar</button>
-              </div>
-            </div>
-          );
-        })()}
 
         {toolModal === 'equipment' && (
           <div className="modal-backdrop" onClick={() => setToolModal(null)}>
@@ -944,12 +925,24 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
             className={`diagram-wrap ${isPanning ? 'is-panning' : 'can-pan'}`}
             onMouseDown={startPan}
           >
-            {!d.cables.length && !d.equipment.length && (
-              <p className="muted">
-                {element.type === 'NODO'
-                  ? 'Nodo vacío: agrega una OLT y un ODF (o splitters) con la barra de herramientas, y traza un cable desde este nodo en el mapa.'
-                  : 'Este elemento no tiene cables. Traza cables hacia/desde él en el mapa.'}
-              </p>
+            {!d.cables.length && (
+              <div className="diag-empty-cables">
+                <span className="muted">
+                  {element.type === 'NODO' && !d.equipment.length
+                    ? 'Nodo vacío: agrega una OLT y un ODF (o splitters) con la barra de herramientas, o asocia cables ya trazados.'
+                    : 'Esta caja no tiene cables asociados. Traza cables en el mapa o asocia puntas cercanas existentes.'}
+                </span>
+                {onOpenAttachCables && (
+                  <button
+                    type="button"
+                    id="diag-empty-attach-btn"
+                    className="primary"
+                    onClick={onOpenAttachCables}
+                  >
+                    🔌 Asociar cables cercanos
+                  </button>
+                )}
+              </div>
             )}
             <svg
               ref={svgRef}
@@ -1157,6 +1150,41 @@ export default function BoxEditor({ element, onClose, onShowOnMap, onEditData, o
             </svg>
           </div>
         )}
+
+        {sel && !disconnectMode && (() => {
+          if (sel.type === 'conn') {
+            const conn = d?.connections.find(c => c.id === sel.id);
+            if (!conn) return null;
+            return (
+              <div className="sel-action-bar" id="diag-sel-bar">
+                <span>
+                  <b>Conexión seleccionada ({conn.kind === 'conector' ? 'Conector' : 'Fusión'}):</b>{' '}
+                  {formatEndLabel(conn.a_kind, conn.a_id, conn.a_port)} ↔ {formatEndLabel(conn.b_kind, conn.b_id, conn.b_port)}
+                </span>
+                <div className="sel-action-btns">
+                  <button type="button" id="diag-sel-delete" className="danger" disabled={busy} onClick={() => void deleteSelected()}>
+                    ✂ Desconectar (Supr)
+                  </button>
+                  <button type="button" onClick={() => setSel(null)}>Cancelar</button>
+                </div>
+              </div>
+            );
+          }
+          const splName = sel.type === 'spl' ? d?.splitters.find(s => s.id === sel.id)?.name : undefined;
+          const eqName = sel.type === 'eq' ? d?.equipment.find(e => e.id === sel.id)?.name : undefined;
+          const targetLabel = sel.type === 'spl' ? `Splitter ${splName ?? `#${sel.id}`}` : `Equipo ${eqName ?? `#${sel.id}`}`;
+          return (
+            <div className="sel-action-bar" id="diag-sel-bar">
+              <span><b>Seleccionado:</b> {targetLabel}</span>
+              <div className="sel-action-btns">
+                <button type="button" id="diag-sel-delete" className="danger" disabled={busy} onClick={() => void deleteSelected()}>
+                  🗑 Eliminar (Supr)
+                </button>
+                <button type="button" onClick={() => setSel(null)}>Cancelar</button>
+              </div>
+            </div>
+          );
+        })()}
 
         {flash && (
           <div className={`trace ${traceCollapsed ? 'collapsed' : ''}`}>
