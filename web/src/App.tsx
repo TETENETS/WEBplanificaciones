@@ -10,6 +10,7 @@ import {
   useMap,
   useMapEvents,
   Marker,
+  Pane,
   ZoomControl,
 } from 'react-leaflet';
 import type { LatLngBoundsExpression } from 'leaflet';
@@ -44,6 +45,8 @@ const DEFAULT_PROJECT_SETTINGS: ProjectSettings = {
   coverageMode: 'streets',
   poleMaxSpanM: 80,
 };
+
+const DEFAULT_ALL_NAPS_OPACITY_PCT = 11;
 
 function multiToLeaflet(poly: GeoMultiPolygon | null | undefined): [number, number][][][] {
   if (!poly?.coordinates?.length) return [];
@@ -343,6 +346,7 @@ export default function App() {
   const [showAllNapCoverage, setShowAllNapCoverage] = useState(false);
   const [allNapsCoverage, setAllNapsCoverage] = useState<AllNapsCoverageResult | null>(null);
   const [allNapsLoading, setAllNapsLoading] = useState(false);
+  const [allNapsOpacityPct, setAllNapsOpacityPct] = useState(DEFAULT_ALL_NAPS_OPACITY_PCT);
   const [osrmStatus, setOsrmStatus] = useState<OsrmStatus | null>(null);
   const [osrmChecking, setOsrmChecking] = useState(false);
   const osrmAutoChecked = useRef(false);
@@ -1960,21 +1964,23 @@ export default function App() {
           ))}
 
           {/* Área de cobertura de todas las NAPs (toggle en barra superior) */}
-          {showAllNapCoverage && allNapsCoverage?.naps.map(nap => {
-            const poly = multiToLeaflet(nap.polygon);
-            const col = napCoverageColor(nap.free, nap.capacity);
-            return poly.length > 0 ? (
-              <Polygon
-                key={`all-nap-cov-${nap.id}`}
-                positions={poly}
-                pathOptions={{ color: col, weight: 1.5, fillColor: col, fillOpacity: 0.11, dashArray: '4 3' }}
-              >
-                <Tooltip sticky>
-                  <b>{nap.name}</b> · Cobertura {allNapsCoverage.radius} m ({allNapsCoverage.effectiveStreetM} m calle + {allNapsCoverage.dropMarginM} m) · {nap.free}/{nap.capacity} libres
-                </Tooltip>
-              </Polygon>
-            ) : null;
-          })}
+          <Pane name="allNapsCoveragePane" style={{ zIndex: 350 }}>
+            {showAllNapCoverage && allNapsCoverage?.naps.map(nap => {
+              const poly = multiToLeaflet(nap.polygon);
+              const col = napCoverageColor(nap.free, nap.capacity);
+              return poly.length > 0 ? (
+                <Polygon
+                  key={`all-nap-cov-${nap.id}`}
+                  positions={poly}
+                  pathOptions={{ color: col, weight: 1.5, fillColor: col, fillOpacity: allNapsOpacityPct / 100, dashArray: '4 3' }}
+                >
+                  <Tooltip sticky>
+                    <b>{nap.name}</b> · Cobertura {allNapsCoverage.radius} m ({allNapsCoverage.effectiveStreetM} m calle + {allNapsCoverage.dropMarginM} m) · {nap.free}/{nap.capacity} libres
+                  </Tooltip>
+                </Polygon>
+              ) : null;
+            })}
+          </Pane>
 
           {/* Área de cobertura automática al seleccionar una NAP */}
           {selectedNapCoverage && (() => {
@@ -2414,6 +2420,44 @@ export default function App() {
                         {showAllNapCoverage ? 'Ocultar NAPs' : 'Todas las NAPs'}
                       </button>
                     </div>
+
+                    {showAllNapCoverage && (
+                      <div className="cov-opacity-box">
+                        <div className="cov-opacity-head">
+                          <label htmlFor="cov-all-naps-opacity">Opacidad del relleno (NAPs)</label>
+                          <div className="cov-opacity-meta">
+                            <span className="cov-opacity-val">
+                              {allNapsOpacityPct === 100 ? '100% (sólido)' : `${allNapsOpacityPct}%`}
+                            </span>
+                            {allNapsOpacityPct !== DEFAULT_ALL_NAPS_OPACITY_PCT && (
+                              <button
+                                type="button"
+                                id="cov-opacity-reset"
+                                className="cov-opacity-reset"
+                                title={`Restablecer opacidad por defecto (${DEFAULT_ALL_NAPS_OPACITY_PCT}%)`}
+                                onClick={() => setAllNapsOpacityPct(DEFAULT_ALL_NAPS_OPACITY_PCT)}
+                              >
+                                {DEFAULT_ALL_NAPS_OPACITY_PCT}%
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        <input
+                          id="cov-all-naps-opacity"
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={1}
+                          value={allNapsOpacityPct}
+                          aria-label="Opacidad del relleno del área de cobertura de todas las NAPs"
+                          onChange={e => setAllNapsOpacityPct(Number(e.target.value))}
+                        />
+                        <div className="cov-opacity-scale" aria-hidden="true">
+                          <span>0% transparente</span>
+                          <span>100% sólido</span>
+                        </div>
+                      </div>
+                    )}
 
                     {coverageMode === 'streets' && osrmStatus && !osrmStatus.reachable && !coverage?.result.fallbackReason && (
                       <div className="result warn">
